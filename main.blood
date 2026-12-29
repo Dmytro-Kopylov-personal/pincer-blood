@@ -1,0 +1,24 @@
+namespace pincer
+
+priv fn probe(label: str, url: str) needs { http.Client, std.sys.Stdio } fails { std.sys.IoError } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 8_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 8_000 })
+        .with_max_response_bytes(2 * 1024 * 1024)
+    let res = try http.Client.execute(req)
+    match res {
+        .Ok(resp) => {
+            std.sys.Stdio.write_out("$label: HTTP ${resp.status} (${resp.body.len()} bytes)\n")?
+        }
+        .Err(err) => {
+            std.sys.Stdio.write_out("$label: ERR ${err.describe()}\n")?
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { http.Client.Host } {
+        probe("lobsters", "https://lobste.rs/hottest.json")?
+        probe("hn-top", "https://hacker-news.firebaseio.com/v0/topstories.json")?
+        probe("algolia", "https://hn.algolia.com/api/v1/search?tags=story&hitsPerPage=2&query=rust")?
+    }
+}
