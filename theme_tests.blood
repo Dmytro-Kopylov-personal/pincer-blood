@@ -1,0 +1,157 @@
+namespace pincer
+
+priv fn assert_all_tag(p: Palette, expected_tag: u32) {
+    assert p.bg.tag() == expected_tag
+    assert p.surface.tag() == expected_tag
+    assert p.raised.tag() == expected_tag
+    assert p.text.tag() == expected_tag
+    assert p.muted.tag() == expected_tag
+    assert p.border.tag() == expected_tag
+    assert p.accent.tag() == expected_tag
+    assert p.warning.tag() == expected_tag
+    assert p.hot.tag() == expected_tag
+    assert p.success.tag() == expected_tag
+    assert p.saved.tag() == expected_tag
+    assert p.link.tag() == expected_tag
+    assert p.quote.tag() == expected_tag
+    assert p.code_fg.tag() == expected_tag
+    assert p.code_bg.tag() == expected_tag
+    assert p.selected_bg.tag() == expected_tag
+    assert p.selected_bar.tag() == expected_tag
+    assert p.op_fg.tag() == expected_tag
+    assert p.op_bg.tag() == expected_tag
+    assert p.banner_bg.tag() == expected_tag
+    assert p.banner_fg.tag() == expected_tag
+    assert p.chip_fg.tag() == expected_tag
+    assert p.overlay_bg.tag() == expected_tag
+    assert p.keycap_fg.tag() == expected_tag
+    for i in 0..5 {
+        assert p.rails[i].tag() == expected_tag
+        assert p.tag_colors[i].tag() == expected_tag
+    }
+}
+
+test "all 10 themes resolve with expected color tags and distinct palettes" {
+    for i in 0..10 {
+        let tid = ThemeId.from_index(i)
+        let p = Palette.for_theme(tid, false)
+        let hc = Palette.for_theme(tid, true)
+        if tid is .Ansi {
+            assert_all_tag(p, ui.tokens.COLOR_TAG_ANSI)
+            assert_all_tag(hc, ui.tokens.COLOR_TAG_ANSI)
+        } else {
+            assert_all_tag(p, ui.tokens.COLOR_TAG_RGB)
+            assert_all_tag(hc, ui.tokens.COLOR_TAG_RGB)
+        }
+        assert p != hc
+    }
+
+    // Spot-check exact RGB values against reference palettes.
+    let dark = Palette.for_theme(.Dark, false)
+    assert dark.accent == ui.tokens.PackedColor.rgb(94, 214, 236)
+    assert dark.hot == ui.tokens.PackedColor.rgb(244, 114, 100)
+
+    let pincer = Palette.for_theme(.Pincer, false)
+    assert pincer.accent == ui.tokens.PackedColor.rgb(240, 104, 82)
+    assert pincer != dark
+
+    let cat = Palette.for_theme(.Catppuccin, false)
+    assert cat.text == ui.tokens.PackedColor.rgb(205, 214, 244)
+
+    let tokyo = Palette.for_theme(.TokyoNight, false)
+    assert tokyo.accent == ui.tokens.PackedColor.rgb(125, 207, 255)
+
+    let gruv = Palette.for_theme(.Gruvbox, false)
+    assert gruv.warning == ui.tokens.PackedColor.rgb(250, 189, 47)
+
+    let rose = Palette.for_theme(.RosePine, false)
+    assert rose.hot == ui.tokens.PackedColor.rgb(235, 111, 146)
+
+    let nord = Palette.for_theme(.Nord, false)
+    assert nord.accent == ui.tokens.PackedColor.rgb(136, 192, 208)
+
+    let drac = Palette.for_theme(.Dracula, false)
+    assert drac.success == ui.tokens.PackedColor.rgb(80, 250, 123)
+
+    let light = Palette.for_theme(.Light, false)
+    assert light.accent == ui.tokens.PackedColor.rgb(24, 100, 192)
+}
+
+test "Palette.to_tui_theme maps surfaces inks depth and mode" {
+    let dark = Palette.for_theme(.Dark, false)
+    let dt = dark.to_tui_theme()
+    assert dt.sunken == dark.bg
+    assert dt.base == dark.surface
+    assert dt.raised == dark.raised
+    assert dt.overlay == dark.overlay_bg
+    assert dt.selected == dark.selected_bg
+    assert dt.text.foreground == dark.text
+    assert dt.title.attributes == ui.tokens.ATTR_BOLD
+    assert dt.accent.foreground == dark.accent
+    assert dt.link.foreground == dark.link
+    assert dt.link.attributes == ui.tokens.ATTR_UNDERLINE
+    assert dt.ok.foreground == dark.success
+    assert dt.warn.foreground == dark.warning
+    assert dt.danger.foreground == dark.hot
+    assert dt.border == dark.border
+    assert dt.border_focus == dark.accent
+    assert dt.depth is .Truecolor
+    assert dt.mode is .Dark
+
+    let light = Palette.for_theme(.Light, false)
+    let lt = light.to_tui_theme()
+    assert lt.depth is .Truecolor
+    assert lt.mode is .Light
+
+    let ansi_p = Palette.for_theme(.Ansi, false)
+    let at = ansi_p.to_tui_theme()
+    assert at.depth is .C16
+    assert at.mode is .Dark
+}
+
+test "Palette.swatches returns accent hot warning success saved" {
+    let p = Palette.for_theme(.Pincer, false)
+    let sw = p.swatches()
+    assert sw[0] == p.accent
+    assert sw[1] == p.hot
+    assert sw[2] == p.warning
+    assert sw[3] == p.success
+    assert sw[4] == p.saved
+}
+
+test "tag_color_for is deterministic and selects from tag_colors" {
+    let p = Palette.for_theme(.Dark, false)
+    let c1 = tag_color_for(p, "rust")
+    let c2 = tag_color_for(p, "rust")
+    assert c1 == c2
+
+    let tags = ["rust", "systems", "compilers", "linux", "security", "web", "ai", "databases"]
+    for t in tags {
+        let c = tag_color_for(p, t)
+        let in_palette = c == p.tag_colors[0]
+            || c == p.tag_colors[1]
+            || c == p.tag_colors[2]
+            || c == p.tag_colors[3]
+            || c == p.tag_colors[4]
+        assert in_palette
+    }
+}
+
+test "score_heat_color and score_heat_bar thresholds" {
+    let p = Palette.for_theme(.Dark, false)
+    assert score_heat_color(p, -5) == p.muted
+    assert score_heat_color(p, 0) == p.muted
+    assert score_heat_color(p, 24) == p.muted
+    assert score_heat_color(p, 25) == p.warning
+    assert score_heat_color(p, 99) == p.warning
+    assert score_heat_color(p, 100) == p.hot
+    assert score_heat_color(p, 500) == p.hot
+
+    assert score_heat_bar(-1) == "▁  "
+    assert score_heat_bar(0) == "▁  "
+    assert score_heat_bar(24) == "▁  "
+    assert score_heat_bar(25) == "▁▄ "
+    assert score_heat_bar(99) == "▁▄ "
+    assert score_heat_bar(100) == "▁▄▇"
+    assert score_heat_bar(999) == "▁▄▇"
+}

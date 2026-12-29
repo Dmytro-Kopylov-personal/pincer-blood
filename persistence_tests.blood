@@ -1,0 +1,189 @@
+namespace pincer
+
+test "save and reload persisted state roundtrip" {
+    provide { std.sys.MemFs } {
+        let story1 = Story {
+            short_id: "abc123"
+            title: "Writing a TUI in Blood"
+            url: "https://example.com/blood-tui"
+            score: 42
+            comment_count: 17
+            tags: ["blood", "tui"]
+            submitter_user: "alice"
+            comments_url: "https://lobste.rs/s/abc123"
+            description_plain: "Notes on terminal UI architecture"
+            feed: .Hottest
+        }
+        let story2 = Story {
+            short_id: "987654"
+            title: "Show HN: Pincer"
+            url: "https://example.com/pincer"
+            score: 120
+            comment_count: 35
+            tags: ["show-hn"]
+            submitter_user: "bob"
+            comments_url: "https://news.ycombinator.com/item?id=987654"
+            feed: .HnShow
+        }
+        let original = PersistedState {
+            theme: .TokyoNight
+            density: .Cozy
+            nav_mode: .Infinite
+            split_pane: true
+            hide_read: true
+            high_contrast: true
+            read_keys: ["lobsters:abc123", "hn:987654"]
+            bookmarks: [story1, story2]
+        }
+
+        let path = "/virtual/state/pincer/state-v2.json"
+        save_state_to(path, original)?
+
+        let reloaded = load_state_from(path)
+        assert reloaded == original
+    }
+}
+
+test "missing state and config files return defaults" {
+    provide { std.sys.MemFs } {
+        let st = load_state_from("/virtual/does/not/exist/state-v2.json")
+        assert st == PersistedState {}
+
+        let cfg = load_config_from("/virtual/does/not/exist/config.json")
+        assert cfg == UserConfig {}
+    }
+}
+
+test "corrupt json returns defaults" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/virtual/bad")?
+        std.sys.write_text("/virtual/bad/state.json", "{ not valid json !!!")?
+        std.sys.write_text("/virtual/bad/config.json", "[1, 2, 3")?
+
+        assert load_state_from("/virtual/bad/state.json") == PersistedState {}
+        assert load_config_from("/virtual/bad/config.json") == UserConfig {}
+    }
+}
+
+test "clamp persisted state caps read_keys and bookmarks keeping latest" {
+    let keys: Vec<str> = []
+    for i in 0..(MAX_PERSISTED_READ_KEYS + 25) {
+        keys.push("k:$i")
+    }
+    let bookmarks: Vec<Story> = []
+    for i in 0..(MAX_PERSISTED_BOOKMARKS + 10) {
+        bookmarks.push(Story {
+            short_id: "$i"
+            title: "Story $i"
+            feed: .HnTop
+        })
+    }
+    let raw = PersistedState {
+        theme: .Nord
+        density: .Cozy
+        nav_mode: .Infinite
+        split_pane: true
+        hide_read: true
+        high_contrast: false
+        read_keys: keys
+        bookmarks: bookmarks
+    }
+
+    let clamped = clamp_persisted_state(raw)
+    assert clamped.theme == .Nord
+    assert clamped.density == .Cozy
+    assert clamped.nav_mode == .Infinite
+    assert clamped.split_pane == true
+    assert clamped.hide_read == true
+    assert clamped.high_contrast == false
+
+    assert clamped.read_keys.len() == MAX_PERSISTED_READ_KEYS
+    assert clamped.read_keys[0] == "k:25"
+    assert clamped.read_keys[MAX_PERSISTED_READ_KEYS - 1] == "k:${MAX_PERSISTED_READ_KEYS + 24}"
+
+    assert clamped.bookmarks.len() == MAX_PERSISTED_BOOKMARKS
+    assert clamped.bookmarks[0].short_id == "10"
+    assert clamped.bookmarks[MAX_PERSISTED_BOOKMARKS - 1].short_id == "${MAX_PERSISTED_BOOKMARKS + 9}"
+}
+
+test "load config from loads custom rss feeds and theme" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/virtual/cfg")?
+        let json = """
+        {
+          "theme": "catppuccin",
+          "default_feed": "hn-top",
+          "density": "cozy",
+          "split_pane": true,
+          "high_contrast": false,
+          "feeds": [
+            { "name": "Blood Blog", "url": "https://blood.dev/rss.xml" },
+            { "name": "Lobsters", "url": "https://lobste.rs/rss" }
+          ]
+        }
+        """
+        std.sys.write_text("/virtual/cfg/config.json", json)?
+
+        let cfg = load_config_from("/virtual/cfg/config.json")
+        assert cfg.theme == "catppuccin"
+        assert cfg.default_feed == "hn-top"
+        assert cfg.density == "cozy"
+        assert cfg.split_pane == true
+        assert cfg.high_contrast == false
+        assert cfg.feeds.len() == 2
+        assert cfg.feeds[0] == RssFeedSource { name: "Blood Blog", url: "https://blood.dev/rss.xml" }
+        assert cfg.feeds[1] == RssFeedSource { name: "Lobsters", url: "https://lobste.rs/rss" }
+    }
+}
+
+test "env path resolution and config overrides" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert config_file_path() == .None
+        assert state_file_path() == .None
+
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        assert config_file_path() == .Some("/home/tester/.config/pincer/config.json")
+        assert state_file_path() == .Some("/home/tester/.local/state/pincer/state-v2.json")
+
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg/cfg")
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/xdg/state")
+        assert config_file_path() == .Some("/xdg/cfg/pincer/config.json")
+        assert state_file_path() == .Some("/xdg/state/pincer/state-v2.json")
+
+        std.sys.Env.Test.set("PINCER_CONFIG", "/custom/config.json")
+        std.sys.Env.Test.set("PINCER_STATE", "/custom/state.json")
+        assert config_file_path() == .Some("/custom/config.json")
+        assert state_file_path() == .Some("/custom/state.json")
+
+        // Empty override falls back to XDG
+        std.sys.Env.Test.set("PINCER_CONFIG", "")
+        assert config_file_path() == .Some("/xdg/cfg/pincer/config.json")
+
+        // Write config at XDG path, then verify env overrides preserve other fields
+        std.sys.Fs.make_dir_all("/xdg/cfg/pincer")?
+        std.sys.write_text("/xdg/cfg/pincer/config.json", "{\"theme\": \"nord\", \"default_feed\": \"all\", \"density\": \"cozy\", \"high_contrast\": false}")?
+        std.sys.Env.Test.set("PINCER_THEME", "gruvbox")
+        std.sys.Env.Test.set("PINCER_FEED", "rss")
+        std.sys.Env.Test.set("PINCER_HIGH_CONTRAST", "true")
+
+        let cfg = load_config()
+        assert cfg.theme == "gruvbox"
+        assert cfg.default_feed == "rss"
+        assert cfg.density == "cozy"
+        assert cfg.high_contrast == true
+
+        std.sys.Env.Test.set("PINCER_HIGH_CONTRAST", "1")
+        assert load_config().high_contrast == true
+
+        // Save and load state via env-resolved path
+        let st = PersistedState {
+            theme: .RosePine
+            split_pane: true
+            read_keys: ["hn:42"]
+        }
+        save_state(st)?
+        assert load_state() == st
+        let saved_raw = std.sys.Fs.read_text("/custom/state.json")?
+        assert saved_raw.contains("\n")
+    }
+}

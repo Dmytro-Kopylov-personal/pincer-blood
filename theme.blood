@@ -1,0 +1,596 @@
+namespace pincer
+
+/// Complete semantic color palette for one theme (or high-contrast mode).
+@derive(Eq)
+pub struct Palette {
+    pub bg: ui.tokens.PackedColor
+    pub surface: ui.tokens.PackedColor
+    pub raised: ui.tokens.PackedColor
+    pub text: ui.tokens.PackedColor
+    pub muted: ui.tokens.PackedColor
+    pub border: ui.tokens.PackedColor
+    pub accent: ui.tokens.PackedColor
+    pub warning: ui.tokens.PackedColor
+    pub hot: ui.tokens.PackedColor
+    pub success: ui.tokens.PackedColor
+    pub saved: ui.tokens.PackedColor
+    pub link: ui.tokens.PackedColor
+    pub quote: ui.tokens.PackedColor
+    pub code_fg: ui.tokens.PackedColor
+    pub code_bg: ui.tokens.PackedColor
+    pub selected_bg: ui.tokens.PackedColor
+    pub selected_bar: ui.tokens.PackedColor
+    pub op_fg: ui.tokens.PackedColor
+    pub op_bg: ui.tokens.PackedColor
+    pub banner_bg: ui.tokens.PackedColor
+    pub banner_fg: ui.tokens.PackedColor
+    pub chip_fg: ui.tokens.PackedColor
+    pub overlay_bg: ui.tokens.PackedColor
+    pub keycap_fg: ui.tokens.PackedColor
+    pub rails: [ui.tokens.PackedColor; 5]
+    pub tag_colors: [ui.tokens.PackedColor; 5]
+}
+
+priv fn theme_rgb(r: u8, g: u8, b: u8) -> ui.tokens.PackedColor {
+    ui.tokens.PackedColor.rgb(r, g, b)
+}
+
+priv fn theme_ansi(idx: u8) -> ui.tokens.PackedColor {
+    ui.tokens.PackedColor.ansi(idx)
+}
+
+priv fn high_contrast_ansi_palette() -> Palette {
+    Palette {
+        bg: theme_ansi(0)
+        surface: theme_ansi(0)
+        raised: theme_ansi(0)
+        text: theme_ansi(15)
+        muted: theme_ansi(7)
+        border: theme_ansi(15)
+        accent: theme_ansi(14)
+        warning: theme_ansi(11)
+        hot: theme_ansi(9)
+        success: theme_ansi(10)
+        saved: theme_ansi(13)
+        link: theme_ansi(14)
+        quote: theme_ansi(11)
+        code_fg: theme_ansi(0)
+        code_bg: theme_ansi(15)
+        selected_bg: theme_ansi(4)
+        selected_bar: theme_ansi(11)
+        op_fg: theme_ansi(0)
+        op_bg: theme_ansi(14)
+        banner_bg: theme_ansi(15)
+        banner_fg: theme_ansi(0)
+        chip_fg: theme_ansi(0)
+        overlay_bg: theme_ansi(0)
+        keycap_fg: theme_ansi(11)
+        rails: [theme_ansi(14), theme_ansi(11), theme_ansi(13), theme_ansi(10), theme_ansi(15)]
+        tag_colors: [theme_ansi(14), theme_ansi(11), theme_ansi(10), theme_ansi(13), theme_ansi(15)]
+    }
+}
+
+priv fn high_contrast_rgb_palette() -> Palette {
+    Palette {
+        bg: theme_rgb(0, 0, 0)
+        surface: theme_rgb(0, 0, 0)
+        raised: theme_rgb(16, 16, 24)
+        text: theme_rgb(255, 255, 255)
+        muted: theme_rgb(204, 204, 204)
+        border: theme_rgb(255, 255, 255)
+        accent: theme_rgb(0, 255, 255)
+        warning: theme_rgb(255, 255, 0)
+        hot: theme_rgb(255, 85, 85)
+        success: theme_rgb(85, 255, 85)
+        saved: theme_rgb(255, 85, 255)
+        link: theme_rgb(128, 255, 255)
+        quote: theme_rgb(255, 255, 128)
+        code_fg: theme_rgb(0, 0, 0)
+        code_bg: theme_rgb(255, 255, 255)
+        selected_bg: theme_rgb(0, 0, 170)
+        selected_bar: theme_rgb(255, 255, 0)
+        op_fg: theme_rgb(0, 0, 0)
+        op_bg: theme_rgb(128, 255, 255)
+        banner_bg: theme_rgb(255, 255, 255)
+        banner_fg: theme_rgb(0, 0, 0)
+        chip_fg: theme_rgb(0, 0, 0)
+        overlay_bg: theme_rgb(0, 0, 0)
+        keycap_fg: theme_rgb(255, 255, 0)
+        rails: [
+            theme_rgb(128, 255, 255),
+            theme_rgb(255, 255, 0),
+            theme_rgb(255, 85, 255),
+            theme_rgb(85, 255, 85),
+            theme_rgb(255, 255, 255),
+        ]
+        tag_colors: [
+            theme_rgb(128, 255, 255),
+            theme_rgb(255, 255, 0),
+            theme_rgb(85, 255, 85),
+            theme_rgb(255, 85, 255),
+            theme_rgb(255, 255, 255),
+        ]
+    }
+}
+
+/// Resolves the full color palette for `theme` and optional `high_contrast`.
+/// Strictly uses `PackedColor.theme_ansi(...)` for `ThemeId.Ansi` and
+/// `PackedColor.theme_rgb(...)` for the 9 truecolor themes.
+pub fn Palette.for_theme(theme: ThemeId, high_contrast: bool) -> Palette {
+    if high_contrast {
+        if theme is .Ansi {
+            return high_contrast_ansi_palette()
+        }
+        return high_contrast_rgb_palette()
+    }
+    match theme {
+        .Dark => Palette {
+            bg: theme_rgb(18, 22, 31)
+            surface: theme_rgb(26, 31, 43)
+            raised: theme_rgb(33, 39, 53)
+            text: theme_rgb(236, 240, 248)
+            muted: theme_rgb(138, 150, 170)
+            border: theme_rgb(74, 84, 104)
+            accent: theme_rgb(94, 214, 236)
+            warning: theme_rgb(245, 194, 107)
+            hot: theme_rgb(244, 114, 100)
+            success: theme_rgb(110, 212, 154)
+            saved: theme_rgb(203, 152, 247)
+            link: theme_rgb(126, 188, 255)
+            quote: theme_rgb(154, 178, 206)
+            code_fg: theme_rgb(245, 194, 107)
+            code_bg: theme_rgb(34, 40, 54)
+            selected_bg: theme_rgb(42, 49, 64)
+            selected_bar: theme_rgb(94, 214, 236)
+            op_fg: theme_rgb(18, 22, 31)
+            op_bg: theme_rgb(244, 114, 100)
+            banner_bg: theme_rgb(26, 31, 43)
+            banner_fg: theme_rgb(236, 240, 248)
+            chip_fg: theme_rgb(18, 22, 31)
+            overlay_bg: theme_rgb(19, 23, 33)
+            keycap_fg: theme_rgb(236, 240, 248)
+            rails: [
+                theme_rgb(94, 214, 236),
+                theme_rgb(245, 194, 107),
+                theme_rgb(203, 152, 247),
+                theme_rgb(110, 212, 154),
+                theme_rgb(244, 114, 100),
+            ]
+            tag_colors: [
+                theme_rgb(94, 214, 236),
+                theme_rgb(166, 218, 149),
+                theme_rgb(203, 152, 247),
+                theme_rgb(245, 194, 107),
+                theme_rgb(138, 180, 248),
+            ]
+        }
+        .Pincer => Palette {
+            bg: theme_rgb(24, 16, 16)
+            surface: theme_rgb(36, 24, 25)
+            raised: theme_rgb(46, 31, 32)
+            text: theme_rgb(248, 239, 230)
+            muted: theme_rgb(158, 144, 138)
+            border: theme_rgb(96, 74, 72)
+            accent: theme_rgb(240, 104, 82)
+            warning: theme_rgb(247, 184, 92)
+            hot: theme_rgb(255, 96, 74)
+            success: theme_rgb(106, 206, 168)
+            saved: theme_rgb(226, 148, 212)
+            link: theme_rgb(138, 206, 235)
+            quote: theme_rgb(210, 176, 156)
+            code_fg: theme_rgb(255, 196, 128)
+            code_bg: theme_rgb(48, 34, 34)
+            selected_bg: theme_rgb(58, 39, 39)
+            selected_bar: theme_rgb(240, 104, 82)
+            op_fg: theme_rgb(24, 16, 16)
+            op_bg: theme_rgb(240, 104, 82)
+            banner_bg: theme_rgb(36, 24, 25)
+            banner_fg: theme_rgb(248, 239, 230)
+            chip_fg: theme_rgb(24, 16, 16)
+            overlay_bg: theme_rgb(28, 19, 20)
+            keycap_fg: theme_rgb(247, 184, 92)
+            rails: [
+                theme_rgb(240, 104, 82),
+                theme_rgb(247, 184, 92),
+                theme_rgb(106, 206, 168),
+                theme_rgb(138, 206, 235),
+                theme_rgb(226, 148, 212),
+            ]
+            tag_colors: [
+                theme_rgb(247, 184, 92),
+                theme_rgb(106, 206, 168),
+                theme_rgb(240, 134, 114),
+                theme_rgb(138, 206, 235),
+                theme_rgb(226, 148, 212),
+            ]
+        }
+        .Catppuccin => Palette {
+            bg: theme_rgb(24, 24, 37)
+            surface: theme_rgb(30, 30, 46)
+            raised: theme_rgb(49, 50, 68)
+            text: theme_rgb(205, 214, 244)
+            muted: theme_rgb(147, 153, 178)
+            border: theme_rgb(88, 91, 112)
+            accent: theme_rgb(137, 220, 235)
+            warning: theme_rgb(249, 226, 175)
+            hot: theme_rgb(243, 139, 168)
+            success: theme_rgb(166, 227, 161)
+            saved: theme_rgb(203, 166, 247)
+            link: theme_rgb(137, 180, 250)
+            quote: theme_rgb(180, 190, 254)
+            code_fg: theme_rgb(250, 179, 135)
+            code_bg: theme_rgb(49, 50, 68)
+            selected_bg: theme_rgb(49, 50, 68)
+            selected_bar: theme_rgb(203, 166, 247)
+            op_fg: theme_rgb(24, 24, 37)
+            op_bg: theme_rgb(243, 139, 168)
+            banner_bg: theme_rgb(24, 24, 37)
+            banner_fg: theme_rgb(205, 214, 244)
+            chip_fg: theme_rgb(24, 24, 37)
+            overlay_bg: theme_rgb(24, 24, 37)
+            keycap_fg: theme_rgb(203, 166, 247)
+            rails: [
+                theme_rgb(137, 220, 235),
+                theme_rgb(249, 226, 175),
+                theme_rgb(203, 166, 247),
+                theme_rgb(166, 227, 161),
+                theme_rgb(243, 139, 168),
+            ]
+            tag_colors: [
+                theme_rgb(148, 226, 213),
+                theme_rgb(203, 166, 247),
+                theme_rgb(250, 179, 135),
+                theme_rgb(137, 180, 250),
+                theme_rgb(166, 227, 161),
+            ]
+        }
+        .TokyoNight => Palette {
+            bg: theme_rgb(22, 22, 30)
+            surface: theme_rgb(26, 27, 38)
+            raised: theme_rgb(31, 35, 53)
+            text: theme_rgb(192, 202, 245)
+            muted: theme_rgb(115, 122, 162)
+            border: theme_rgb(65, 72, 104)
+            accent: theme_rgb(125, 207, 255)
+            warning: theme_rgb(224, 175, 104)
+            hot: theme_rgb(247, 118, 142)
+            success: theme_rgb(158, 206, 106)
+            saved: theme_rgb(187, 154, 247)
+            link: theme_rgb(122, 162, 247)
+            quote: theme_rgb(154, 165, 206)
+            code_fg: theme_rgb(255, 158, 100)
+            code_bg: theme_rgb(36, 40, 59)
+            selected_bg: theme_rgb(40, 52, 87)
+            selected_bar: theme_rgb(125, 207, 255)
+            op_fg: theme_rgb(26, 27, 38)
+            op_bg: theme_rgb(247, 118, 142)
+            banner_bg: theme_rgb(26, 27, 38)
+            banner_fg: theme_rgb(192, 202, 245)
+            chip_fg: theme_rgb(26, 27, 38)
+            overlay_bg: theme_rgb(22, 22, 30)
+            keycap_fg: theme_rgb(125, 207, 255)
+            rails: [
+                theme_rgb(125, 207, 255),
+                theme_rgb(224, 175, 104),
+                theme_rgb(187, 154, 247),
+                theme_rgb(158, 206, 106),
+                theme_rgb(247, 118, 142),
+            ]
+            tag_colors: [
+                theme_rgb(115, 218, 202),
+                theme_rgb(187, 154, 247),
+                theme_rgb(255, 158, 100),
+                theme_rgb(122, 162, 247),
+                theme_rgb(158, 206, 106),
+            ]
+        }
+        .Gruvbox => Palette {
+            bg: theme_rgb(29, 32, 33)
+            surface: theme_rgb(40, 40, 40)
+            raised: theme_rgb(50, 48, 47)
+            text: theme_rgb(235, 219, 178)
+            muted: theme_rgb(168, 153, 132)
+            border: theme_rgb(102, 92, 84)
+            accent: theme_rgb(142, 192, 124)
+            warning: theme_rgb(250, 189, 47)
+            hot: theme_rgb(254, 128, 25)
+            success: theme_rgb(184, 187, 38)
+            saved: theme_rgb(211, 134, 155)
+            link: theme_rgb(131, 165, 152)
+            quote: theme_rgb(189, 174, 147)
+            code_fg: theme_rgb(254, 128, 25)
+            code_bg: theme_rgb(60, 56, 54)
+            selected_bg: theme_rgb(60, 56, 54)
+            selected_bar: theme_rgb(250, 189, 47)
+            op_fg: theme_rgb(40, 40, 40)
+            op_bg: theme_rgb(254, 128, 25)
+            banner_bg: theme_rgb(40, 40, 40)
+            banner_fg: theme_rgb(235, 219, 178)
+            chip_fg: theme_rgb(40, 40, 40)
+            overlay_bg: theme_rgb(29, 32, 33)
+            keycap_fg: theme_rgb(250, 189, 47)
+            rails: [
+                theme_rgb(131, 165, 152),
+                theme_rgb(250, 189, 47),
+                theme_rgb(211, 134, 155),
+                theme_rgb(184, 187, 38),
+                theme_rgb(254, 128, 25),
+            ]
+            tag_colors: [
+                theme_rgb(131, 165, 152),
+                theme_rgb(250, 189, 47),
+                theme_rgb(184, 187, 38),
+                theme_rgb(211, 134, 155),
+                theme_rgb(254, 128, 25),
+            ]
+        }
+        .RosePine => Palette {
+            bg: theme_rgb(25, 23, 36)
+            surface: theme_rgb(31, 29, 46)
+            raised: theme_rgb(38, 35, 58)
+            text: theme_rgb(224, 222, 244)
+            muted: theme_rgb(144, 140, 170)
+            border: theme_rgb(82, 79, 103)
+            accent: theme_rgb(156, 207, 216)
+            warning: theme_rgb(246, 193, 119)
+            hot: theme_rgb(235, 111, 146)
+            success: theme_rgb(49, 116, 143)
+            saved: theme_rgb(196, 167, 231)
+            link: theme_rgb(156, 207, 216)
+            quote: theme_rgb(235, 188, 186)
+            code_fg: theme_rgb(246, 193, 119)
+            code_bg: theme_rgb(31, 29, 46)
+            selected_bg: theme_rgb(38, 35, 58)
+            selected_bar: theme_rgb(235, 111, 146)
+            op_fg: theme_rgb(25, 23, 36)
+            op_bg: theme_rgb(235, 111, 146)
+            banner_bg: theme_rgb(25, 23, 36)
+            banner_fg: theme_rgb(224, 222, 244)
+            chip_fg: theme_rgb(25, 23, 36)
+            overlay_bg: theme_rgb(25, 23, 36)
+            keycap_fg: theme_rgb(235, 188, 186)
+            rails: [
+                theme_rgb(156, 207, 216),
+                theme_rgb(246, 193, 119),
+                theme_rgb(196, 167, 231),
+                theme_rgb(235, 188, 186),
+                theme_rgb(235, 111, 146),
+            ]
+            tag_colors: [
+                theme_rgb(156, 207, 216),
+                theme_rgb(246, 193, 119),
+                theme_rgb(196, 167, 231),
+                theme_rgb(235, 188, 186),
+                theme_rgb(235, 111, 146),
+            ]
+        }
+        .Nord => Palette {
+            bg: theme_rgb(46, 52, 64)
+            surface: theme_rgb(59, 66, 82)
+            raised: theme_rgb(67, 76, 94)
+            text: theme_rgb(236, 239, 244)
+            muted: theme_rgb(147, 161, 182)
+            border: theme_rgb(76, 86, 106)
+            accent: theme_rgb(136, 192, 208)
+            warning: theme_rgb(235, 203, 139)
+            hot: theme_rgb(191, 97, 106)
+            success: theme_rgb(163, 190, 140)
+            saved: theme_rgb(180, 142, 173)
+            link: theme_rgb(129, 161, 193)
+            quote: theme_rgb(143, 188, 187)
+            code_fg: theme_rgb(235, 203, 139)
+            code_bg: theme_rgb(59, 66, 82)
+            selected_bg: theme_rgb(67, 76, 94)
+            selected_bar: theme_rgb(136, 192, 208)
+            op_fg: theme_rgb(46, 52, 64)
+            op_bg: theme_rgb(191, 97, 106)
+            banner_bg: theme_rgb(46, 52, 64)
+            banner_fg: theme_rgb(236, 239, 244)
+            chip_fg: theme_rgb(46, 52, 64)
+            overlay_bg: theme_rgb(46, 52, 64)
+            keycap_fg: theme_rgb(136, 192, 208)
+            rails: [
+                theme_rgb(136, 192, 208),
+                theme_rgb(235, 203, 139),
+                theme_rgb(180, 142, 173),
+                theme_rgb(163, 190, 140),
+                theme_rgb(208, 135, 112),
+            ]
+            tag_colors: [
+                theme_rgb(136, 192, 208),
+                theme_rgb(163, 190, 140),
+                theme_rgb(180, 142, 173),
+                theme_rgb(235, 203, 139),
+                theme_rgb(208, 135, 112),
+            ]
+        }
+        .Dracula => Palette {
+            bg: theme_rgb(33, 34, 44)
+            surface: theme_rgb(40, 42, 54)
+            raised: theme_rgb(52, 55, 70)
+            text: theme_rgb(248, 248, 242)
+            muted: theme_rgb(148, 163, 199)
+            border: theme_rgb(98, 114, 164)
+            accent: theme_rgb(139, 233, 253)
+            warning: theme_rgb(241, 250, 140)
+            hot: theme_rgb(255, 121, 198)
+            success: theme_rgb(80, 250, 123)
+            saved: theme_rgb(189, 147, 249)
+            link: theme_rgb(139, 233, 253)
+            quote: theme_rgb(189, 147, 249)
+            code_fg: theme_rgb(255, 184, 108)
+            code_bg: theme_rgb(52, 55, 70)
+            selected_bg: theme_rgb(68, 71, 90)
+            selected_bar: theme_rgb(255, 121, 198)
+            op_fg: theme_rgb(40, 42, 54)
+            op_bg: theme_rgb(255, 121, 198)
+            banner_bg: theme_rgb(33, 34, 44)
+            banner_fg: theme_rgb(248, 248, 242)
+            chip_fg: theme_rgb(40, 42, 54)
+            overlay_bg: theme_rgb(33, 34, 44)
+            keycap_fg: theme_rgb(139, 233, 253)
+            rails: [
+                theme_rgb(139, 233, 253),
+                theme_rgb(255, 121, 198),
+                theme_rgb(189, 147, 249),
+                theme_rgb(80, 250, 123),
+                theme_rgb(255, 184, 108),
+            ]
+            tag_colors: [
+                theme_rgb(139, 233, 253),
+                theme_rgb(80, 250, 123),
+                theme_rgb(189, 147, 249),
+                theme_rgb(255, 184, 108),
+                theme_rgb(255, 121, 198),
+            ]
+        }
+        .Light => Palette {
+            bg: theme_rgb(246, 248, 251)
+            surface: theme_rgb(236, 240, 246)
+            raised: theme_rgb(226, 232, 240)
+            text: theme_rgb(0, 0, 0)
+            muted: theme_rgb(96, 104, 120)
+            border: theme_rgb(166, 176, 192)
+            accent: theme_rgb(24, 100, 192)
+            warning: theme_rgb(176, 102, 10)
+            hot: theme_rgb(196, 48, 56)
+            success: theme_rgb(24, 132, 72)
+            saved: theme_rgb(136, 57, 200)
+            link: theme_rgb(18, 92, 186)
+            quote: theme_rgb(78, 92, 114)
+            code_fg: theme_rgb(168, 44, 52)
+            code_bg: theme_rgb(234, 238, 245)
+            selected_bg: theme_rgb(218, 228, 244)
+            selected_bar: theme_rgb(24, 100, 192)
+            op_fg: theme_rgb(255, 255, 255)
+            op_bg: theme_rgb(196, 48, 56)
+            banner_bg: theme_rgb(226, 232, 240)
+            banner_fg: theme_rgb(0, 0, 0)
+            chip_fg: theme_rgb(255, 255, 255)
+            overlay_bg: theme_rgb(246, 248, 251)
+            keycap_fg: theme_rgb(24, 100, 192)
+            rails: [
+                theme_rgb(24, 100, 192),
+                theme_rgb(176, 102, 10),
+                theme_rgb(136, 57, 200),
+                theme_rgb(24, 132, 72),
+                theme_rgb(196, 48, 56),
+            ]
+            tag_colors: [
+                theme_rgb(24, 100, 192),
+                theme_rgb(24, 132, 72),
+                theme_rgb(136, 57, 200),
+                theme_rgb(176, 102, 10),
+                theme_rgb(196, 48, 56),
+            ]
+        }
+        .Ansi => Palette {
+            bg: theme_ansi(0)
+            surface: theme_ansi(0)
+            raised: theme_ansi(8)
+            text: theme_ansi(15)
+            muted: theme_ansi(7)
+            border: theme_ansi(8)
+            accent: theme_ansi(6)
+            warning: theme_ansi(3)
+            hot: theme_ansi(1)
+            success: theme_ansi(2)
+            saved: theme_ansi(5)
+            link: theme_ansi(4)
+            quote: theme_ansi(7)
+            code_fg: theme_ansi(3)
+            code_bg: theme_ansi(0)
+            selected_bg: theme_ansi(8)
+            selected_bar: theme_ansi(6)
+            op_fg: theme_ansi(0)
+            op_bg: theme_ansi(1)
+            banner_bg: theme_ansi(8)
+            banner_fg: theme_ansi(15)
+            chip_fg: theme_ansi(0)
+            overlay_bg: theme_ansi(0)
+            keycap_fg: theme_ansi(6)
+            rails: [theme_ansi(6), theme_ansi(3), theme_ansi(5), theme_ansi(2), theme_ansi(4)]
+            tag_colors: [theme_ansi(6), theme_ansi(2), theme_ansi(5), theme_ansi(3), theme_ansi(4)]
+        }
+    }
+}
+
+/// Converts a `Palette` into a `tui.Theme` for widget rendering.
+pub fn Palette.to_tui_theme(p: Palette) -> tui.Theme {
+    let depth = if p.accent.tag() == ui.tokens.COLOR_TAG_ANSI {
+        std.sys.ColorDepth.C16
+    } else {
+        std.sys.ColorDepth.Truecolor
+    }
+    let mode = if p.bg.tag() == ui.tokens.COLOR_TAG_RGB
+        && ui.tokens.relative_luminance(p.bg.raw() & 0x00ff_ffff) > 0.5
+    {
+        ui.tokens.Theme.Light
+    } else {
+        ui.tokens.Theme.Dark
+    }
+    tui.Theme {
+        sunken: p.bg
+        base: p.surface
+        raised: p.raised
+        overlay: p.overlay_bg
+        selected: p.selected_bg
+        text: tui.InkPen { foreground: p.text, attributes: 0 }
+        title: tui.InkPen { foreground: p.text, attributes: ui.tokens.ATTR_BOLD }
+        quiet: tui.InkPen { foreground: p.muted, attributes: 0 }
+        faint: tui.InkPen { foreground: p.border, attributes: 0 }
+        accent: tui.InkPen { foreground: p.accent, attributes: ui.tokens.ATTR_BOLD }
+        link: tui.InkPen { foreground: p.link, attributes: ui.tokens.ATTR_UNDERLINE }
+        ok: tui.InkPen { foreground: p.success, attributes: 0 }
+        warn: tui.InkPen { foreground: p.warning, attributes: 0 }
+        danger: tui.InkPen { foreground: p.hot, attributes: ui.tokens.ATTR_BOLD }
+        border: p.border
+        border_focus: p.accent
+        depth
+        mode
+    }
+}
+
+/// Returns the 5-color swatch preview `[accent, hot, warning, success, saved]`.
+pub fn Palette.swatches(p: Palette) -> [ui.tokens.PackedColor; 5] {
+    [p.accent, p.hot, p.warning, p.success, p.saved]
+}
+
+@overflow(wrap)
+priv fn theme_fnv1a_64(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let prime: u64 = 0x00000100000001b3
+    for i in 0..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= prime
+    }
+    h
+}
+
+/// Deterministic FNV-1a color selection for a story tag from `p.tag_colors[0..5]`.
+pub fn tag_color_for(p: Palette, tag: str) -> ui.tokens.PackedColor {
+    let idx = theme_fnv1a_64(tag) % 5
+    p.tag_colors[idx]
+}
+
+/// Score heat color: `hot` (>=100), `warning` (25..99), `muted` (<25).
+pub fn score_heat_color(p: Palette, score: i64) -> ui.tokens.PackedColor {
+    if score >= 100 {
+        p.hot
+    } else if score >= 25 {
+        p.warning
+    } else {
+        p.muted
+    }
+}
+
+/// 3-column sparkline heat bar for a story score.
+pub fn score_heat_bar(score: i64) -> str {
+    if score >= 100 {
+        "▁▄▇"
+    } else if score >= 25 {
+        "▁▄ "
+    } else {
+        "▁  "
+    }
+}

@@ -1,0 +1,879 @@
+namespace pincer
+
+priv fn san_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+priv fn san_is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn san_to_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn san_hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn san_is_valid_unicode_scalar(cp: u32) -> bool {
+    cp > 0 && cp <= 0x10_FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)
+}
+
+/// Validates a provider story/comment short ID: non-empty, <= 64 bytes,
+/// strictly ASCII alphanumeric plus `_` and `-`.
+pub fn is_valid_short_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(san_is_ascii_alnum(b) || b == '_' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+/// Sanitizes untrusted single-line text: strips ANSI/CSI/OSC/control hazards
+/// via `terminal.push_sanitized`, collapses consecutive ASCII whitespace to
+/// single spaces, and trims leading/trailing whitespace.
+pub fn sanitize_single_line(s: str) -> str {
+    let raw = std.bytes.Bytes.with_capacity(s.len())
+    terminal.push_sanitized(mut raw, s, false)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let started: bool = false
+    let pending_space: bool = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if san_is_ascii_ws(b) {
+            if started {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                out.push_byte(' ')
+                pending_space = false
+            }
+            out.push_byte(b)
+            started = true
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Sanitizes untrusted multiline text: strips ANSI/CSI/OSC/control hazards
+/// while preserving newlines via `terminal.push_sanitized`, and trims trailing
+/// whitespace.
+pub fn sanitize_multiline(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    terminal.push_sanitized(mut buf, s, true)
+    let end = buf.len()
+    while end > 0 && san_is_ascii_ws(buf.byte(end - 1)) {
+        end -= 1
+    }
+    buf.truncate(end)
+    buf.into_str_lossy()
+}
+
+priv fn decode_named_entity(name: str) -> Option<u32> {
+    match name {
+        "amp" => .Some(0x26)
+        "lt" => .Some(0x3C)
+        "gt" => .Some(0x3E)
+        "quot" => .Some(0x22)
+        "apos" => .Some(0x27)
+        "nbsp" => .Some(0x20)
+        "mdash" => .Some(0x2014)
+        "ndash" => .Some(0x2013)
+        "hellip" => .Some(0x2026)
+        "rsquo" => .Some(0x2019)
+        "lsquo" => .Some(0x2018)
+        "rdquo" => .Some(0x201D)
+        "ldquo" => .Some(0x201C)
+        "copy" => .Some(0x00A9)
+        "reg" => .Some(0x00AE)
+        "trade" => .Some(0x2122)
+        "bull" => .Some(0x2022)
+        "middot" => .Some(0x00B7)
+        "times" => .Some(0x00D7)
+        "rarr" => .Some(0x2192)
+        "larr" => .Some(0x2190)
+        _ => .None
+    }
+}
+
+priv fn decode_numeric_entity(body: str) -> Option<u32> {
+    if body.len() < 2 || body.byte(0) != '#' {
+        return .None
+    }
+    let b1 = body.byte(1)
+    if b1 == 'x' || b1 == 'X' {
+        if body.len() < 3 || body.len() > 8 {
+            return .None
+        }
+        let acc: u32 = 0
+        for i in 2..body.len() {
+            let .Some(d) = san_hex_val(body.byte(i)) else { return .None }
+            acc = acc * 16 + d
+            if acc > 0x10_FFFF {
+                return .None
+            }
+        }
+        if san_is_valid_unicode_scalar(acc) { .Some(acc) } else { .None }
+    } else {
+        if body.len() > 8 {
+            return .None
+        }
+        let acc: u32 = 0
+        for i in 1..body.len() {
+            let b = body.byte(i)
+            if b < '0' || b > '9' {
+                return .None
+            }
+            acc = acc * 10 + (b - '0').to_u32()
+            if acc > 0x10_FFFF {
+                return .None
+            }
+        }
+        if san_is_valid_unicode_scalar(acc) { .Some(acc) } else { .None }
+    }
+}
+
+priv fn decode_entity_body(body: str) -> Option<u32> {
+    if body.is_empty() {
+        return .None
+    }
+    if body.byte(0) == '#' {
+        decode_numeric_entity(body)
+    } else {
+        decode_named_entity(body)
+    }
+}
+
+/// Decodes common named HTML entities and decimal/hex numeric entities
+/// (UTF-8 / Unicode scalar safe).
+pub fn decode_html_entities(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '&' {
+            let limit = std.num.min(n, i + 16)
+            let semi: u64 = 0
+            let found_semi: bool = false
+            let j = i + 1
+            while j < limit {
+                let c = s.byte(j)
+                if c == ';' {
+                    semi = j
+                    found_semi = true
+                    break
+                }
+                if c == '&' || c == '<' || san_is_ascii_ws(c) {
+                    break
+                }
+                j += 1
+            }
+            if found_semi && semi > i + 1 {
+                let body = s[i + 1..semi]
+                if decode_entity_body(body) is .Some(cp) {
+                    let _ = out.push_scalar(cp)
+                    i = semi + 1
+                    continue
+                }
+            }
+            out.push_byte('&')
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn san_ascii_starts_with_ci(s: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > s.len() {
+        return false
+    }
+    for k in 0..pat.len() {
+        if san_to_ascii_lower(s.byte(at + k)) != san_to_ascii_lower(pat.byte(k)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn san_is_skip_tag(name: str) -> bool {
+    name == "script"
+        || name == "style"
+        || name == "noscript"
+        || name == "svg"
+        || name == "nav"
+        || name == "header"
+        || name == "footer"
+}
+
+priv fn san_is_raw_skip_tag(name: str) -> bool {
+    name == "script" || name == "style"
+}
+
+priv fn san_parse_tag_name(raw: str, start: u64, end: u64) -> (bool, str, bool) {
+    let i = start
+    while i < end && san_is_ascii_ws(raw.byte(i)) {
+        i += 1
+    }
+    let is_close = false
+    if i < end && raw.byte(i) == '/' {
+        is_close = true
+        i += 1
+        while i < end && san_is_ascii_ws(raw.byte(i)) {
+            i += 1
+        }
+    }
+    let name_buf = std.bytes.Bytes.with_capacity(16)
+    while i < end {
+        let b = raw.byte(i)
+        if san_is_ascii_alnum(b) || b == '-' || b == '_' || b == ':' {
+            name_buf.push_byte(san_to_ascii_lower(b))
+            i += 1
+        } else {
+            break
+        }
+    }
+    let self_closing = false
+    let k = end
+    while k > start && san_is_ascii_ws(raw.byte(k - 1)) {
+        k -= 1
+    }
+    if k > start && raw.byte(k - 1) == '/' {
+        self_closing = true
+    }
+    (is_close, name_buf.into_str_lossy(), self_closing)
+}
+
+priv fn san_extract_href_attr(raw: str, start: u64, end: u64) -> str {
+    let i = start
+    while i < end && san_is_ascii_ws(raw.byte(i)) {
+        i += 1
+    }
+    // Skip tag name
+    while i < end && !san_is_ascii_ws(raw.byte(i)) && raw.byte(i) != '/' {
+        i += 1
+    }
+    while i < end {
+        while i < end && (san_is_ascii_ws(raw.byte(i)) || raw.byte(i) == '/') {
+            i += 1
+        }
+        if i >= end {
+            break
+        }
+        let attr_start = i
+        while i < end && !san_is_ascii_ws(raw.byte(i)) && raw.byte(i) != '=' && raw.byte(i) != '/' {
+            i += 1
+        }
+        let attr_end = i
+        let is_href = (attr_end - attr_start == 4) && san_ascii_starts_with_ci(raw, attr_start, "href")
+        while i < end && san_is_ascii_ws(raw.byte(i)) {
+            i += 1
+        }
+        if i < end && raw.byte(i) == '=' {
+            i += 1
+            while i < end && san_is_ascii_ws(raw.byte(i)) {
+                i += 1
+            }
+            if i >= end {
+                break
+            }
+            let q = raw.byte(i)
+            let val_start: u64 = i
+            let val_end: u64 = i
+            if q == '"' || q == '\'' {
+                i += 1
+                val_start = i
+                while i < end && raw.byte(i) != q {
+                    i += 1
+                }
+                val_end = i
+                if i < end {
+                    i += 1
+                }
+            } else {
+                val_start = i
+                while i < end && !san_is_ascii_ws(raw.byte(i)) && raw.byte(i) != '>' {
+                    i += 1
+                }
+                val_end = i
+            }
+            if is_href {
+                let raw_val = raw[val_start..val_end]
+                return decode_html_entities(raw_val).trim()
+            }
+        }
+    }
+    ""
+}
+
+priv fn san_find_tag_end(raw: str, open_pos: u64) -> u64 {
+    let n = raw.len()
+    let i = open_pos + 1
+    let quote: u8 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn ensure_newline(mut out: std.bytes.Bytes) {
+    if out.len() > 0 && out.byte(out.len() - 1) != '\n' {
+        out.push_byte('\n')
+    }
+}
+
+priv fn ensure_blank_line(mut out: std.bytes.Bytes) {
+    if out.len() == 0 {
+        return
+    }
+    // Trim trailing horizontal spaces on current line before adding newlines.
+    let end = out.len()
+    while end > 0 && (out.byte(end - 1) == ' ' || out.byte(end - 1) == '\t') {
+        end -= 1
+    }
+    out.truncate(end)
+    if out.len() == 0 {
+        return
+    }
+    if out.byte(out.len() - 1) != '\n' {
+        out.push_byte('\n')
+        out.push_byte('\n')
+    } else if out.len() < 2 || out.byte(out.len() - 2) != '\n' {
+        out.push_byte('\n')
+    }
+}
+
+priv fn push_quote_prefix(mut out: std.bytes.Bytes, quote_depth: u64) {
+    let k: u64 = 0
+    while k < quote_depth {
+        out.push_str("> ")
+        k += 1
+    }
+}
+
+priv fn append_text_chunk(
+    mut out: std.bytes.Bytes,
+    chunk: str,
+    in_pre: u64,
+    quote_depth: u64,
+    mut at_line_start: bool,
+    mut prev_ws: bool,
+) {
+    let decoded = decode_html_entities(chunk)
+    let n = decoded.len()
+    if in_pre > 0 {
+        let i: u64 = 0
+        while i < n {
+            let b = decoded.byte(i)
+            if b == '\r' {
+                if i + 1 < n && decoded.byte(i + 1) == '\n' {
+                    i += 1
+                }
+                out.push_byte('\n')
+                at_line_start = true
+                prev_ws = true
+            } else if b == '\n' {
+                out.push_byte('\n')
+                at_line_start = true
+                prev_ws = true
+            } else {
+                if at_line_start && quote_depth > 0 {
+                    push_quote_prefix(mut out, quote_depth)
+                }
+                out.push_byte(b)
+                at_line_start = false
+                prev_ws = false
+            }
+            i += 1
+        }
+        return
+    }
+
+    for i in 0..n {
+        let b = decoded.byte(i)
+        if san_is_ascii_ws(b) {
+            if !at_line_start && !prev_ws {
+                out.push_byte(' ')
+                prev_ws = true
+            }
+        } else {
+            if at_line_start && quote_depth > 0 {
+                push_quote_prefix(mut out, quote_depth)
+            }
+            out.push_byte(b)
+            at_line_start = false
+            prev_ws = false
+        }
+    }
+}
+
+priv fn normalize_blank_lines(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    let seen_content = false
+    let consecutive_blank: u64 = 0
+    while i < n {
+        let line_start = i
+        while i < n && text.byte(i) != '\n' {
+            i += 1
+        }
+        let line_end = i
+        if i < n && text.byte(i) == '\n' {
+            i += 1
+        }
+        // Trim trailing horizontal spaces on this line.
+        while line_end > line_start && (text.byte(line_end - 1) == ' ' || text.byte(line_end - 1) == '\t') {
+            line_end -= 1
+        }
+        let is_blank = line_end == line_start
+        if is_blank {
+            if seen_content {
+                consecutive_blank += 1
+            }
+        } else {
+            if seen_content {
+                if consecutive_blank >= 1 {
+                    out.push_byte('\n')
+                    out.push_byte('\n')
+                } else {
+                    out.push_byte('\n')
+                }
+            }
+            out.push_str_range(text, line_start, line_end - line_start)
+            seen_content = true
+            consecutive_blank = 0
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Converts HTML (HN comments, RSS descriptions, or full article pages) into
+/// clean readable plain text.
+pub fn html_to_plain_text(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    let in_pre: u64 = 0
+    let quote_depth: u64 = 0
+    let at_line_start = true
+    let prev_ws = true
+
+    let skip_tag: str = ""
+    let skip_depth: u64 = 0
+
+    let in_inline_code = false
+    let code_buf = std.bytes.Bytes.new()
+
+    let in_link = false
+    let link_href: str = ""
+    let link_text_start: u64 = 0
+
+    while i < n {
+        // Inside a raw-text skip block (<script> or <style>): scan directly for closing tag.
+        if skip_depth > 0 && san_is_raw_skip_tag(skip_tag) {
+            if raw.byte(i) == '<' && i + 2 < n && raw.byte(i + 1) == '/' && san_ascii_starts_with_ci(raw, i + 2, skip_tag) {
+                let after = i + 2 + skip_tag.len()
+                if after < n && (raw.byte(after) == '>' || san_is_ascii_ws(raw.byte(after))) {
+                    let close_end = san_find_tag_end(raw, i)
+                    skip_depth = 0
+                    skip_tag = ""
+                    i = if close_end < n { close_end + 1 } else { n }
+                    continue
+                }
+            }
+            i += 1
+            continue
+        }
+
+        // HTML comment: <!-- ... -->
+        if raw.byte(i) == '<' && san_ascii_starts_with_ci(raw, i, "<!--") {
+            let end_pos = std.text.find_sub_in(raw, i + 4, n, "-->")
+            if end_pos is .Some(pos) {
+                i = pos + 3
+            } else {
+                i = n
+            }
+            continue
+        }
+
+        if raw.byte(i) == '<' {
+            let tag_end = san_find_tag_end(raw, i)
+            let (is_close, tag_name, self_closing) = san_parse_tag_name(raw, i + 1, tag_end)
+            let next_i = if tag_end < n { tag_end + 1 } else { n }
+
+            // Handle structured skip blocks (<noscript>, <svg>, <nav>, <header>, <footer>).
+            if skip_depth > 0 {
+                if tag_name == skip_tag {
+                    if is_close {
+                        skip_depth -= 1
+                        if skip_depth == 0 {
+                            skip_tag = ""
+                        }
+                    } else if !self_closing {
+                        skip_depth += 1
+                    }
+                }
+                i = next_i
+                continue
+            }
+
+            if !is_close && san_is_skip_tag(tag_name) && !self_closing {
+                skip_tag = tag_name
+                skip_depth = 1
+                i = next_i
+                continue
+            }
+
+            // Inside inline <code>, ignore nested formatting tags until </code>.
+            if in_inline_code {
+                if is_close && tag_name == "code" {
+                    in_inline_code = false
+                    let raw_code = code_buf.to_str() catch { _ => "" }
+                    let decoded_code = decode_html_entities(raw_code)
+                    let trimmed_code = decoded_code.trim()
+                    if !trimmed_code.is_empty() {
+                        let has_nl = trimmed_code.contains("\n")
+                        if at_line_start && quote_depth > 0 {
+                            push_quote_prefix(mut out, quote_depth)
+                        }
+                        if !has_nl && trimmed_code.len() <= 120 {
+                            out.push_byte('`')
+                            out.push_str(trimmed_code)
+                            out.push_byte('`')
+                            at_line_start = false
+                            prev_ws = false
+                        } else {
+                            ensure_blank_line(mut out)
+                            out.push_str(trimmed_code)
+                            ensure_blank_line(mut out)
+                            at_line_start = true
+                            prev_ws = true
+                        }
+                    }
+                    code_buf.clear()
+                }
+                i = next_i
+                continue
+            }
+
+            if !is_close {
+                match tag_name {
+                    "h1" => {
+                        ensure_blank_line(mut out)
+                        if quote_depth > 0 {
+                            push_quote_prefix(mut out, quote_depth)
+                        }
+                        out.push_str("# ")
+                        at_line_start = false
+                        prev_ws = true
+                    }
+                    "h2" => {
+                        ensure_blank_line(mut out)
+                        if quote_depth > 0 {
+                            push_quote_prefix(mut out, quote_depth)
+                        }
+                        out.push_str("## ")
+                        at_line_start = false
+                        prev_ws = true
+                    }
+                    "h3" => {
+                        ensure_blank_line(mut out)
+                        if quote_depth > 0 {
+                            push_quote_prefix(mut out, quote_depth)
+                        }
+                        out.push_str("### ")
+                        at_line_start = false
+                        prev_ws = true
+                    }
+                    "h4" | "h5" | "h6" => {
+                        ensure_blank_line(mut out)
+                        at_line_start = true
+                        prev_ws = true
+                    }
+                    "p" => {
+                        ensure_blank_line(mut out)
+                        at_line_start = true
+                        prev_ws = true
+                    }
+                    "br" => {
+                        out.push_byte('\n')
+                        at_line_start = true
+                        prev_ws = true
+                    }
+                    "div" | "tr" | "section" | "article" | "hr" => {
+                        ensure_newline(mut out)
+                        at_line_start = true
+                        prev_ws = true
+                    }
+                    "td" | "th" => {
+                        if !at_line_start && !prev_ws {
+                            out.push_byte(' ')
+                            prev_ws = true
+                        }
+                    }
+                    "li" => {
+                        ensure_newline(mut out)
+                        if quote_depth > 0 {
+                            push_quote_prefix(mut out, quote_depth)
+                        }
+                        out.push_str("• ")
+                        at_line_start = false
+                        prev_ws = true
+                    }
+                    "ul" | "ol" => {
+                        ensure_newline(mut out)
+                        at_line_start = true
+                        prev_ws = true
+                    }
+                    "blockquote" => {
+                        ensure_blank_line(mut out)
+                        quote_depth += 1
+                        at_line_start = true
+                        prev_ws = true
+                    }
+                    "pre" => {
+                        ensure_blank_line(mut out)
+                        in_pre += 1
+                        at_line_start = true
+                        prev_ws = true
+                    }
+                    "code" => {
+                        if in_pre == 0 && !self_closing {
+                            in_inline_code = true
+                            code_buf.clear()
+                        }
+                    }
+                    "a" => {
+                        if !self_closing {
+                            let href = san_extract_href_attr(raw, i + 1, tag_end)
+                            if href.starts_with("http://") || href.starts_with("https://") {
+                                in_link = true
+                                link_href = href
+                                link_text_start = out.len()
+                            } else {
+                                in_link = false
+                                link_href = ""
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match tag_name {
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" => {
+                        ensure_blank_line(mut out)
+                        at_line_start = true
+                        prev_ws = true
+                    }
+                    "div" | "tr" | "li" | "ul" | "ol" | "section" | "article" => {
+                        ensure_newline(mut out)
+                        at_line_start = true
+                        prev_ws = true
+                    }
+                    "blockquote" => {
+                        if quote_depth > 0 {
+                            quote_depth -= 1
+                        }
+                        ensure_blank_line(mut out)
+                        at_line_start = true
+                        prev_ws = true
+                    }
+                    "pre" => {
+                        if in_pre > 0 {
+                            in_pre -= 1
+                        }
+                        ensure_blank_line(mut out)
+                        at_line_start = true
+                        prev_ws = true
+                    }
+                    "a" => {
+                        if in_link && !link_href.is_empty() {
+                            let label_raw = if link_text_start <= out.len() {
+                                out.to_str_range(link_text_start, out.len()) catch { _ => "" }
+                            } else {
+                                ""
+                            }
+                            let label_trimmed = label_raw.trim()
+                            if !label_trimmed.is_empty() && label_trimmed != link_href {
+                                if out.len() > 0 && out.byte(out.len() - 1) != ' ' && out.byte(out.len() - 1) != '\n' {
+                                    out.push_byte(' ')
+                                }
+                                out.push_byte('(')
+                                out.push_str(link_href)
+                                out.push_byte(')')
+                                at_line_start = false
+                                prev_ws = false
+                            }
+                        }
+                        in_link = false
+                        link_href = ""
+                    }
+                    _ => {}
+                }
+            }
+
+            i = next_i
+            continue
+        }
+
+        // Plain text run until next '<'.
+        let text_start = i
+        while i < n && raw.byte(i) != '<' {
+            i += 1
+        }
+        if skip_depth > 0 {
+            continue
+        }
+        if in_inline_code {
+            code_buf.push_str_range(raw, text_start, i - text_start)
+            continue
+        }
+        append_text_chunk(
+            mut out,
+            raw[text_start..i],
+            in_pre,
+            quote_depth,
+            mut at_line_start,
+            mut prev_ws,
+        )
+    }
+
+    // Flush unclosed inline code if any.
+    if in_inline_code && code_buf.len() > 0 {
+        let raw_code = code_buf.to_str() catch { _ => "" }
+        let trimmed_code = decode_html_entities(raw_code).trim()
+        if !trimmed_code.is_empty() {
+            out.push_byte('`')
+            out.push_str(trimmed_code)
+            out.push_byte('`')
+        }
+    }
+
+    let plain = out.into_str_lossy()
+    let normalized = normalize_blank_lines(plain)
+    sanitize_multiline(normalized)
+}
+
+priv fn san_is_url_stop(b: u8) -> bool {
+    san_is_ascii_ws(b)
+        || b == '<'
+        || b == '>'
+        || b == '"'
+        || b == '\''
+        || b == ')'
+        || b == ']'
+        || b == '}'
+}
+
+priv fn san_is_url_trailing_punct(b: u8) -> bool {
+    b == '.'
+        || b == ','
+        || b == ';'
+        || b == ':'
+        || b == ')'
+        || b == ']'
+        || b == '}'
+        || b == '>'
+        || b == '"'
+        || b == '\''
+}
+
+priv fn san_find_next_scheme(text: str, from: u64) -> Option<u64> {
+    let n = text.len()
+    let a = std.text.find_sub_in(text, from, n, "https://")
+    let b = std.text.find_sub_in(text, from, n, "http://")
+    match (a, b) {
+        (.Some(pa), .Some(pb)) => .Some(std.num.min(pa, pb))
+        (.Some(pa), .None) => .Some(pa)
+        (.None, .Some(pb)) => .Some(pb)
+        (.None, .None) => .None
+    }
+}
+
+/// Scans `text` for `https://` and `http://` URLs, strips trailing
+/// punctuation (`.,;:)]}>"'`), deduplicates, caps at 40 links, and returns
+/// `ArticleLink { url, label }`.
+pub fn extract_web_urls(text: str) -> Vec<ArticleLink> {
+    let links: Vec<ArticleLink> = []
+    let seen: Set<str> = Set.new()
+    let n = text.len()
+    let cursor: u64 = 0
+    while cursor < n && links.len() < 40 {
+        let .Some(pos) = san_find_next_scheme(text, cursor) else { break }
+        let end = pos
+        while end < n && !san_is_url_stop(text.byte(end)) {
+            end += 1
+        }
+        let trim_end = end
+        while trim_end > pos && san_is_url_trailing_punct(text.byte(trim_end - 1)) {
+            trim_end -= 1
+        }
+        let candidate = text[pos..trim_end].clone()
+        let parsed = try std.url.parse(candidate)
+        if parsed is .Ok(u) {
+            if !u.host.is_empty() && !seen.contains(candidate) {
+                let label = if u.host.starts_with("www.") && u.host.len() > 4 {
+                    u.host[4..].clone()
+                } else {
+                    u.host.clone()
+                }
+                let _ = seen.insert(candidate.clone())
+                links.push(ArticleLink { url: candidate, label })
+            }
+        }
+        cursor = if end > pos { end } else { pos + 1 }
+    }
+    links
+}
+
+/// Counts whitespace-separated words in `text`.
+pub fn count_words(text: str) -> u64 {
+    let count: u64 = 0
+    let in_word = false
+    for i in 0..text.len() {
+        if san_is_ascii_ws(text.byte(i)) {
+            in_word = false
+        } else if !in_word {
+            count += 1
+            in_word = true
+        }
+    }
+    count
+}
+
+/// Estimates reading time in minutes at 200 WPM, returning at least 1.
+pub fn estimate_read_mins(words: u64) -> u64 {
+    if words == 0 {
+        return 1
+    }
+    (words - 1) / 200 + 1
+}

@@ -1,0 +1,134 @@
+namespace pincer
+
+pub const MAX_PERSISTED_READ_KEYS: u64 = 2000
+pub const MAX_PERSISTED_BOOKMARKS: u64 = 500
+
+priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(val) = std.sys.Env.var(name) else { return .None }
+    if val.is_empty() { return .None }
+    .Some(val)
+}
+
+/// Resolve user config file path (`PINCER_CONFIG`, `$XDG_CONFIG_HOME/pincer/config.json`, or `$HOME/.config/pincer/config.json`).
+pub fn config_file_path() -> Option<str> needs { std.sys.Env } {
+    if non_empty_env("PINCER_CONFIG") is .Some(p) {
+        return .Some(p)
+    }
+    if non_empty_env("XDG_CONFIG_HOME") is .Some(xdg) {
+        return .Some(std.path.join(xdg, "pincer/config.json"))
+    }
+    if non_empty_env("HOME") is .Some(home) {
+        return .Some(std.path.join(home, ".config/pincer/config.json"))
+    }
+    .None
+}
+
+/// Resolve persisted state file path (`PINCER_STATE`, `$XDG_STATE_HOME/pincer/state-v2.json`, or `$HOME/.local/state/pincer/state-v2.json`).
+pub fn state_file_path() -> Option<str> needs { std.sys.Env } {
+    if non_empty_env("PINCER_STATE") is .Some(p) {
+        return .Some(p)
+    }
+    if non_empty_env("XDG_STATE_HOME") is .Some(xdg) {
+        return .Some(std.path.join(xdg, "pincer/state-v2.json"))
+    }
+    if non_empty_env("HOME") is .Some(home) {
+        return .Some(std.path.join(home, ".local/state/pincer/state-v2.json"))
+    }
+    .None
+}
+
+/// Load user configuration from `path`, returning defaults on missing file or parse failure.
+pub fn load_config_from(path: str) -> UserConfig needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return UserConfig {}
+        std.Malformed { .. } => return UserConfig {}
+    }
+    std.json.decode<UserConfig>(raw) catch {
+        std.json.Bad { .. } => UserConfig {}
+    }
+}
+
+/// Load user configuration from `config_file_path()` and apply environment overrides.
+pub fn load_config() -> UserConfig needs { std.sys.Fs, std.sys.Env } {
+    let cfg = match config_file_path() {
+        .Some(path) => load_config_from(path)
+        .None => UserConfig {}
+    }
+    if non_empty_env("PINCER_THEME") is .Some(theme) {
+        cfg.theme = theme
+    }
+    if non_empty_env("PINCER_FEED") is .Some(feed) {
+        cfg.default_feed = feed
+    }
+    if non_empty_env("PINCER_HIGH_CONTRAST") is .Some(hc) {
+        if hc == "1" || hc == "true" {
+            cfg.high_contrast = true
+        }
+    }
+    cfg
+}
+
+/// Load persisted state from `path`, returning defaults on missing file or parse failure.
+pub fn load_state_from(path: str) -> PersistedState needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return PersistedState {}
+        std.Malformed { .. } => return PersistedState {}
+    }
+    std.json.decode<PersistedState>(raw) catch {
+        std.json.Bad { .. } => PersistedState {}
+    }
+}
+
+/// Load persisted state from `state_file_path()`.
+pub fn load_state() -> PersistedState needs { std.sys.Fs, std.sys.Env } {
+    match state_file_path() {
+        .Some(path) => load_state_from(path)
+        .None => PersistedState {}
+    }
+}
+
+/// Return a clamped copy where `read_keys` keeps at most the last `MAX_PERSISTED_READ_KEYS` items
+/// and `bookmarks` keeps at most the last `MAX_PERSISTED_BOOKMARKS` items.
+pub fn clamp_persisted_state(state: PersistedState) -> PersistedState {
+    let rk_len = state.read_keys.len()
+    let rk_start = if rk_len > MAX_PERSISTED_READ_KEYS { rk_len - MAX_PERSISTED_READ_KEYS } else { 0 }
+    let read_keys = state.read_keys.slice(rk_start, rk_len)
+
+    let bm_len = state.bookmarks.len()
+    let bm_start = if bm_len > MAX_PERSISTED_BOOKMARKS { bm_len - MAX_PERSISTED_BOOKMARKS } else { 0 }
+    let bookmarks = state.bookmarks.slice(bm_start, bm_len)
+
+    PersistedState {
+        theme: state.theme
+        density: state.density
+        nav_mode: state.nav_mode
+        split_pane: state.split_pane
+        hide_read: state.hide_read
+        high_contrast: state.high_contrast
+        read_keys: read_keys
+        bookmarks: bookmarks
+    }
+}
+
+/// Persist clamped state as pretty JSON (falling back to compact) to `path`.
+pub fn save_state_to(path: str, state: PersistedState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_res = try std.path.parent(path)
+    if parent_res is .Ok(dir) {
+        if !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
+    let clamped = clamp_persisted_state(state)
+    let compact = std.json.encode(clamped)
+    let payload = std.json.format_pretty(compact) catch {
+        std.json.Bad { .. } => compact
+    }
+    std.sys.write_text(path, payload)?
+}
+
+/// Persist state to `state_file_path()` if available.
+pub fn save_state(state: PersistedState) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if state_file_path() is .Some(path) {
+        save_state_to(path, state)?
+    }
+}

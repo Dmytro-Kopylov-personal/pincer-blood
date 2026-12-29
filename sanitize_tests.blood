@@ -1,0 +1,131 @@
+namespace pincer
+
+test "is_valid_short_id accepts valid ids and rejects unsafe ones" {
+    assert is_valid_short_id("abc123")
+    assert is_valid_short_id("A_b-9")
+    assert is_valid_short_id("42")
+    assert !is_valid_short_id("")
+    assert !is_valid_short_id("../etc/passwd")
+    assert !is_valid_short_id("abc/def")
+    assert !is_valid_short_id("abc?x=1")
+    assert !is_valid_short_id("abc def")
+    assert !is_valid_short_id("abc#frag")
+
+    // Exact 64-byte boundary passes; 65 fails.
+    let s64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let s65 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert s64.len() == 64
+    assert s65.len() == 65
+    assert is_valid_short_id(s64)
+    assert !is_valid_short_id(s65)
+}
+
+test "sanitize_single_line strips ANSI CSI OSC controls and collapses whitespace" {
+    assert sanitize_single_line("  hello\t\tworld \n\r  again  ") == "hello world again"
+    assert sanitize_single_line("\x1b[31mred\x1b[0m  text") == "red text"
+    assert sanitize_single_line("\x1b]0;evil title\x07clean") == "clean"
+    assert sanitize_single_line("   \n\t  ") == ""
+    assert sanitize_single_line("café\tnaïve") == "café naïve"
+}
+
+test "sanitize_multiline preserves newlines strips ANSI and trims trailing whitespace" {
+    assert sanitize_multiline("line 1\n\x1b[1;32mline 2\x1b[0m\n\n  ") == "line 1\nline 2"
+    assert sanitize_multiline("  indented\n    more  \n") == "  indented\n    more"
+    assert sanitize_multiline("\x1b]2;bad\x07ok\r\nnext") == "ok\nnext"
+    assert sanitize_multiline("   \n\n") == ""
+}
+
+test "decode_html_entities decodes named decimal and hex entities safely" {
+    assert decode_html_entities("a &amp; b &lt; c &gt; d") == "a & b < c > d"
+    assert decode_html_entities("&quot;hi&quot; &apos;there&apos; &#39;ok&#x27;") == "\"hi\" 'there' 'ok'"
+    assert decode_html_entities("a&nbsp;b&mdash;c&ndash;d&hellip;") == "a b—c–d…"
+    assert decode_html_entities("&lsquo;a&rsquo; &ldquo;b&rdquo;") == "‘a’ “b”"
+    assert decode_html_entities("&#65;&#x42;&#X43;&#x1F980;") == "ABC🦀"
+    // Malformed / unknown / invalid scalars stay safe and do not crash.
+    assert decode_html_entities("a & b; &unknown; &#0; &#xD800; &#99999999;") == "a & b; &unknown; &#0; &#xD800; &#99999999;"
+}
+
+test "html_to_plain_text skips boilerplate and formats headings lists quotes code links" {
+    let html = "<header>Site Nav</header><nav><a href=\"/home\">Home</a></nav>"
+    let html2 = "$html<script>var x = 1 < 2; alert('bad');</script><style>body { color: red; }</style>"
+    let html3 = "$html2<noscript>Enable JS</noscript><svg><path d=\"M0\"/></svg>"
+    let html4 = "$html3<h1>Main Title</h1><h2>Sub Heading</h2><h3>Minor</h3>"
+    let html5 = "$html4<p>Hello &amp; <code>inline_fn()</code>!</p>"
+    let html6 = "$html5<ul><li>First item</li><li>Second item</li></ul>"
+    let html7 = "$html6<blockquote><p>Quoted wisdom</p></blockquote>"
+    let html8 = "$html7<pre><code>let x = 1\nlet y = 2</code></pre>"
+    let html9 = "$html8<p>See <a href=\"https://example.com/a?x=1&amp;y=2\">Example</a> and <a href=\"https://same.org\">https://same.org</a> and <a href=\"/rel\">Rel</a>.</p>"
+    let full = "$html9<footer>Copyright 2026</footer>"
+
+    let plain = html_to_plain_text(full)
+    assert !plain.contains("Site Nav")
+    assert !plain.contains("Home")
+    assert !plain.contains("alert")
+    assert !plain.contains("color: red")
+    assert !plain.contains("Enable JS")
+    assert !plain.contains("M0")
+    assert !plain.contains("Copyright")
+    assert plain.contains("# Main Title")
+    assert plain.contains("## Sub Heading")
+    assert plain.contains("### Minor")
+    assert plain.contains("Hello & `inline_fn()`!")
+    assert plain.contains("• First item")
+    assert plain.contains("• Second item")
+    assert plain.contains("> Quoted wisdom")
+    assert plain.contains("let x = 1\nlet y = 2")
+    assert plain.contains("Example (https://example.com/a?x=1&y=2)")
+    assert plain.contains("https://same.org")
+    assert !plain.contains("https://same.org (https://same.org)")
+    assert plain.contains("Rel.")
+    assert !plain.contains("(/rel)")
+}
+
+test "html_to_plain_text normalizes excessive blank lines and avoids double-decoding tags" {
+    let html = "<p>Alpha</p><br><br><br><br><p>Beta &lt;script&gt;safe&lt;/script&gt;</p>"
+    let plain = html_to_plain_text(html)
+    assert plain == "Alpha\n\nBeta <script>safe</script>"
+    assert !plain.contains("\n\n\n")
+}
+
+test "html_to_plain_text handles table rows and case-insensitive skip tags" {
+    let html = "<SCRIPT>bad()</SCRIPT><table><tr><td>Col1</td><td>Col2</td></tr><tr><td>Col3</td><td>Col4</td></tr></table>"
+    let plain = html_to_plain_text(html)
+    assert !plain.contains("bad")
+    assert plain == "Col1 Col2\nCol3 Col4"
+}
+
+test "extract_web_urls strips punctuation deduplicates and caps at 40" {
+    let text = "Check (https://www.example.com/path.), [http://foo.org/bar;], \"https://www.example.com/path\", and https://sub.domain.io/x: end."
+    let links = extract_web_urls(text)
+    assert links.len() == 3
+    assert links[0] == ArticleLink { url: "https://www.example.com/path", label: "example.com" }
+    assert links[1] == ArticleLink { url: "http://foo.org/bar", label: "foo.org" }
+    assert links[2] == ArticleLink { url: "https://sub.domain.io/x", label: "sub.domain.io" }
+
+    // Cap at 40 links.
+    let many = std.bytes.Bytes.new()
+    for i in 0..55 {
+        many.push_str("https://site")
+        many.push_u64(i)
+        many.push_str(".example.com/p ")
+    }
+    let capped = extract_web_urls(many.into_str_lossy())
+    assert capped.len() == 40
+    assert capped[0].url == "https://site0.example.com/p"
+    assert capped[39].url == "https://site39.example.com/p"
+}
+
+test "count_words and estimate_read_mins" {
+    assert count_words("") == 0
+    assert count_words("   \n\t  ") == 0
+    assert count_words("hello") == 1
+    assert count_words("  one   two\nthree\tfour  ") == 4
+    assert count_words("café résumé naïve") == 3
+
+    assert estimate_read_mins(0) == 1
+    assert estimate_read_mins(1) == 1
+    assert estimate_read_mins(200) == 1
+    assert estimate_read_mins(201) == 2
+    assert estimate_read_mins(400) == 2
+    assert estimate_read_mins(401) == 3
+}
