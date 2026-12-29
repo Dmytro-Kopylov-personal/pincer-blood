@@ -64,3 +64,11 @@ test "persisted state json roundtrip" {
     let decoded = std.json.decode<PersistedState>(encoded)?
     assert decoded == st
 }
+
+test "article image marker parsing" {
+    assert parse_article_image_marker("[[PINCER_IMG:0]]") == .Some(0)
+    assert parse_article_image_marker("  [[PINCER_IMG:7]]  ") == .Some(7)
+    assert parse_article_image_marker("[[PINCER_IMG:]]") == .None
+    assert parse_article_image_marker("[[PINCER_IMG:abc]]") == .None
+    assert parse_article_image_marker("normal text") == .None
+}

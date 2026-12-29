@@ -430,3 +430,208 @@ test "ui empty states and overlay row clicks" {
     let .Some(lk_mi) = lk_hit else { assert false; return }
     assert ta.rt.view.msgs[lk_mi.to_u64()] is .PickLink { idx: 1 }
 }
+
+priv fn ui_test_make_4x4_image(url: str, alt: str) -> DecodedImage {
+    // 4x4 RGBA8 checkerboard of vivid red, green, blue, yellow pixels
+    let pixels: Vec<u8> = [
+        // Row 0
+        240, 64, 64, 255,   240, 64, 64, 255,   64, 200, 96, 255,   64, 200, 96, 255,
+        // Row 1
+        64, 128, 240, 255,  64, 128, 240, 255,  245, 210, 64, 255,  245, 210, 64, 255,
+        // Row 2
+        180, 90, 240, 255,  180, 90, 240, 255,  64, 220, 220, 255,  64, 220, 220, 255,
+        // Row 3
+        255, 255, 255, 255, 32, 32, 48, 255,    240, 120, 40, 255,  40, 180, 140, 255,
+    ]
+    DecodedImage {
+        url: url.clone()
+        alt: alt.clone()
+        width: 4
+        height: 4
+        pixels: pixels
+    }
+}
+
+test "ui article view renders inline halfblock image caption header count and passes audit" {
+    let state = ui_test_make_app()
+    state.view = .Article
+    state.active_story = .Some(state.stories[0].clone())
+    let img_url = "https://example.org/diagrams/pipeline.png"
+    state.article = .Some(ArticleText {
+        title: "Halfblock Terminal Graphics"
+        url: "https://www.example.org/article/graphics"
+        text: "# Visuals\n\n[[PINCER_IMG:0]]\n\nCrisp truecolor rendering."
+        images: [
+            ArticleImage { url: img_url.clone(), alt: "Pipeline Diagram" },
+        ]
+        links: []
+        word_count: 420
+        read_mins: 2
+    })
+    state.inline_images = true
+    state.article_images.insert(img_url.clone(), ui_test_make_4x4_image(img_url, "Pipeline Diagram"))
+
+    let ta = tui.TestApp.new<Msg>(110, 28)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains("1 imgs")
+    assert ta.contains("[i]")
+    assert ta.contains("[I]")
+    assert ta.contains("▀")
+    assert ta.contains("[IMG 1/1]")
+    assert ta.contains("Pipeline Diagram")
+    assert ta.contains("4x4")
+    assert ta.contains("press i for lightbox")
+    assert ta.contains("Crisp truecolor rendering.")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    // ANSI 16-color theme & high contrast also pass frame audit cleanly
+    state.theme = .Ansi
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert ta.contains("▀")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    state.high_contrast = true
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert ta.contains("▀")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+}
+
+test "ui article view inline_images false renders compact placeholder without halfblocks" {
+    let state = ui_test_make_app()
+    state.view = .Article
+    state.active_story = .Some(state.stories[0].clone())
+    let img1 = "https://example.org/img/one.png"
+    let img2 = "https://example.org/img/two.png"
+    let img3 = "https://example.org/img/three.png"
+    state.article = .Some(ArticleText {
+        title: "Inline Toggle Test"
+        url: "https://example.org/article/toggle"
+        text: "Intro\n\n[[PINCER_IMG:0]]\n\n[[PINCER_IMG:1]]\n\n[[PINCER_IMG:2]]\n\nOutro"
+        images: [
+            ArticleImage { url: img1.clone(), alt: "Hero Banner" },
+            ArticleImage { url: img2.clone(), alt: "Chart" },
+            ArticleImage { url: img3.clone(), alt: "Broken Photo" },
+        ]
+        word_count: 200
+        read_mins: 1
+    })
+    state.inline_images = false
+    state.article_images.insert(img1.clone(), ui_test_make_4x4_image(img1, "Hero Banner"))
+
+    let ta = tui.TestApp.new<Msg>(110, 28)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains("3 imgs")
+    assert ta.contains("[IMG 1/3]")
+    assert ta.contains("Hero Banner")
+    assert ta.contains("(press I to show")
+    assert !ta.contains("▀")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    // Also verify loading & error inline states when inline_images is true
+    state.inline_images = true
+    state.loading_images.insert(img2)
+    state.article_image_errors.insert(img3, "HTTP 404")
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains("▀")
+    assert ta.contains("Loading image 2/3 (Chart)")
+    assert ta.contains("[IMG 3 failed: HTTP 404]")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+}
+
+test "ui image lightbox overlay renders counter halfblocks caption hints and backdrop close" {
+    let state = ui_test_make_app()
+    state.view = .Article
+    state.active_story = .Some(state.stories[0].clone())
+    let img1 = "https://example.org/photos/architecture.png"
+    let img2 = "https://example.org/photos/benchmark.png"
+    state.article = .Some(ArticleText {
+        title: "System Architecture"
+        url: "https://example.org/article/arch"
+        text: "[[PINCER_IMG:0]]\n[[PINCER_IMG:1]]"
+        images: [
+            ArticleImage { url: img1.clone(), alt: "System Overview" },
+            ArticleImage { url: img2.clone(), alt: "Benchmark Results" },
+        ]
+        word_count: 350
+        read_mins: 2
+    })
+    state.article_images.insert(img1.clone(), ui_test_make_4x4_image(img1, "System Overview"))
+    state.loading_images.insert(img2.clone())
+    state.overlay = .ImageLightbox
+    state.lightbox_idx = 0
+
+    let ta = tui.TestApp.new<Msg>(110, 32)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains("Image 1/2")
+    assert ta.contains("System Overview")
+    assert ta.contains("▀")
+    assert ta.contains("4x4")
+    assert ta.contains(img1)
+    assert ta.contains("h/l step")
+    assert ta.contains("open in browser")
+    assert ta.contains("copy URL")
+    assert ta.contains("i/Esc close")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    // Backdrop click routes Msg.CloseOverlay
+    let bd_hit = ta.click(0, 0)
+    let .Some(bd_mi) = bd_hit else { assert false; return }
+    assert ta.rt.view.msgs[bd_mi.to_u64()] is .CloseOverlay
+
+    // Step to second image (loading state)
+    state.lightbox_idx = 1
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert ta.contains("Image 2/2")
+    assert ta.contains("Benchmark Results")
+    assert ta.contains("Loading image...")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    // Error state in lightbox
+    let _ = state.loading_images.remove(img2)
+    state.article_image_errors.insert(img2.clone(), "decode failed")
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert ta.contains("Failed to load image: decode failed")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    // Large image downscaling in narrow 80x24 viewport (both inline and lightbox)
+    let big_px: Vec<u8> = Vec.with_capacity(120 * 80 * 4)
+    for y in 0..80 {
+        for x in 0..120 {
+            big_px.push(((x * 2) % 256).to_u8())
+            big_px.push(((y * 3) % 256).to_u8())
+            big_px.push(160)
+            big_px.push(255)
+        }
+    }
+    state.article_images.insert(img1.clone(), DecodedImage {
+        url: img1.clone()
+        alt: "Large Diagram"
+        width: 120
+        height: 80
+        pixels: big_px
+    })
+    state.lightbox_idx = 0
+    let ta_narrow = tui.TestApp.new<Msg>(80, 24)
+    let _ = ta_narrow.draw { mut v => draw_app(state, mut v) }
+    assert ta_narrow.contains("Image 1/2")
+    assert ta_narrow.contains("120x80")
+    assert ta_narrow.contains("▀")
+    assert tui.audit_frame(ta_narrow.rt.view.decl, ta_narrow.rt.laid, ta_narrow.rt.grid).is_empty()
+
+    state.overlay = .None
+    let _ = ta_narrow.draw { mut v => draw_app(state, mut v) }
+    assert ta_narrow.contains("▀")
+    assert ta_narrow.contains("120x80")
+    assert tui.audit_frame(ta_narrow.rt.view.decl, ta_narrow.rt.laid, ta_narrow.rt.grid).is_empty()
+
+    // Help overlay mentions i / I for images
+    state.overlay = .Help
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert ta.contains("i / I")
+    assert ta.contains("Image lightbox")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+}

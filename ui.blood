@@ -35,6 +35,7 @@ pub fn draw_app(app: App, mut v: tui.View<Msg>) {
             .Help => ui_draw_help_overlay(p, vw, vh, mut v)
             .ThemePicker => ui_draw_theme_picker_overlay(app, p, vw, vh, mut v)
             .LinkPicker => ui_draw_link_picker_overlay(app, p, vw, vh, mut v)
+            .ImageLightbox => ui_draw_lightbox_overlay(app, p, vw, vh, mut v)
         }
     }
 }
@@ -998,6 +999,9 @@ priv fn ui_draw_article_view(app: App, p: Palette, vw: u16, content_h: u64, mut 
                 v.span(" · ~${art.read_mins}m read", tui.Style { foreground: p.muted })
                 v.span(" · $pct% · ~${mins_left}m left", tui.Style { foreground: p.accent, bold: true })
                 v.span(" · ${art.links.len()} links", tui.Style { foreground: p.muted })
+                if !art.images.is_empty() {
+                    v.span(" · ${art.images.len()} imgs", tui.Style { foreground: p.muted })
+                }
             }
 
             v.rich(tui.TextOptions {
@@ -1010,6 +1014,10 @@ priv fn ui_draw_article_view(app: App, p: Palette, vw: u16, content_h: u64, mut 
                 v.span(" browser  ", tui.Style { foreground: p.muted })
                 v.span("[L]", tui.Style { foreground: p.keycap_fg, bold: true })
                 v.span(" links  ", tui.Style { foreground: p.muted })
+                v.span("[i]", tui.Style { foreground: p.keycap_fg, bold: true })
+                v.span(" images  ", tui.Style { foreground: p.muted })
+                v.span("[I]", tui.Style { foreground: p.keycap_fg, bold: true })
+                v.span(" toggle  ", tui.Style { foreground: p.muted })
                 v.span("[r]", tui.Style { foreground: p.keycap_fg, bold: true })
                 v.span(" reload", tui.Style { foreground: p.muted })
                 if !app.article_search.is_empty() {
@@ -1044,6 +1052,12 @@ priv fn ui_draw_article_view(app: App, p: Palette, vw: u16, content_h: u64, mut 
                 if trimmed.is_empty() {
                     v.text(" ", tui.TextOptions { foreground: p.muted, background: p.bg })
                     rows_used += 1
+                    continue
+                }
+
+                // Inline image marker: [[PINCER_IMG:N]]
+                if parse_article_image_marker(trimmed) is .Some(img_idx) {
+                    rows_used += ui_draw_article_image_block(app, art, img_idx, col_w.to_u64(), body_h - rows_used, p, mut v)
                     continue
                 }
 
@@ -1192,7 +1206,7 @@ priv fn ui_draw_status_bar(app: App, p: Palette, vw: u16, mut v: tui.View<Msg>) 
     let hints = match app.view {
         .List => "j/k move · Enter comments · a read · v cozy · w split · / filter · S search · T theme · ? help"
         .Comments => "j/k move · z fold · J/K root · P parent · H hot · a read · L links · Esc back"
-        .Article => "j/k scroll · o browser · L links · / find · r reload · y copy · Esc back"
+        .Article => "j/k scroll · o browser · L links · i imgs · / find · r reload · y copy · Esc back"
     }
 
     v.row_keyed("status_bar", tui.Box {
@@ -1306,6 +1320,7 @@ priv fn ui_draw_help_overlay(p: Palette, vw: u16, vh: u16, mut v: tui.View<Msg>)
                     ui_help_section("Article", [
                         ("j/k / Space", "Scroll / page down"),
                         ("g / G", "Top / bottom"),
+                        ("i / I", "Image lightbox / inline"),
                         ("o / L / y", "Browser / links / copy"),
                         ("/ / n", "Find / next match"),
                         ("r / Esc", "Reload / back"),
@@ -1325,6 +1340,7 @@ priv fn ui_draw_help_overlay(p: Palette, vw: u16, vh: u16, mut v: tui.View<Msg>)
             ], p, mut v)
             ui_help_section("Article", [
                 ("j/k / o / L", "Scroll / Browser / Links"),
+                ("i / I", "Image lightbox / inline"),
             ], p, mut v)
             ui_help_section("Global", [
                 ("T / m / ? / q", "Theme / Mode / Help / Quit"),
@@ -1508,6 +1524,486 @@ priv fn ui_draw_link_picker_overlay(app: App, p: Palette, vw: u16, vh: u16, mut 
         })
     }
     v.on_backdrop_click(Msg.CloseOverlay)
+}
+
+priv fn ui_draw_lightbox_overlay(app: App, p: Palette, vw: u16, vh: u16, mut v: tui.View<Msg>) {
+    let modal_w: u16 = std.num.min<u16>(106, if vw > 4 { vw - 4 } else { vw })
+    let modal_max_h: u16 = if vh > 2 { vh - 2 } else { vh }
+    let img_max_cols: u64 = std.num.min<u64>(if vw > 10 { (vw - 10).to_u64() } else { 1 }, 100)
+    let raw_max_rows: u64 = std.num.min<u64>(if vh > 10 { (vh - 10).to_u64() } else { 1 }, 28)
+    let avail_img_rows: u64 = if modal_max_h > 9 { (modal_max_h - 9).to_u64() } else { 1 }
+    let img_max_rows: u64 = std.num.min<u64>(raw_max_rows, avail_img_rows)
+
+    let total: u64 = if app.article is .Some(art) { art.images.len() } else { 0 }
+    let cur_opt = app.current_lightbox_image()
+
+    v.overlay("lightbox", tui.Overlay {
+        width: .fixed(modal_w)
+        height: .Hug
+        max_height: modal_max_h
+        background: p.overlay_bg
+        border: .Rounded
+        border_color: p.accent
+        padding: .xy(2, 1)
+        anchor: .Center
+        backdrop: true
+        trap_focus: true
+    }) { mut v =>
+        if cur_opt is .Some(img_meta) {
+            let alt_clean = ui_single_line(img_meta.alt)
+            let host = ui_url_host(img_meta.url)
+            let alt_or_domain = if !alt_clean.is_empty() {
+                alt_clean
+            } else if !host.is_empty() {
+                host
+            } else {
+                "Image"
+            }
+            let idx_num = app.lightbox_idx + 1
+            v.text("Image $idx_num/$total — $alt_or_domain", tui.TextOptions {
+                foreground: p.accent
+                background: p.overlay_bg
+                bold: true
+                cut: .Right
+            })
+            v.divider(tui.DividerOptions { foreground: p.border, background: p.overlay_bg })
+
+            let dims_prefix = ""
+            if app.article_images.get_view(img_meta.url) is .Some(decoded) {
+                dims_prefix = "${decoded.width}x${decoded.height} · "
+                let (tcols, _trows) = ui_halfblock_target_size(
+                    decoded.width.to_u64(),
+                    decoded.height.to_u64(),
+                    img_max_cols,
+                    img_max_rows,
+                )
+                if tcols > 0 {
+                    v.row(tui.Box {
+                        width: .Fill
+                        justify: .Center
+                        background: p.overlay_bg
+                        clip: true
+                    }) { mut v =>
+                        v.col(tui.Box {
+                            width: .fixed(tcols.to_u16())
+                            background: p.overlay_bg
+                            clip: true
+                        }) { mut v =>
+                            let _ = ui_draw_halfblock_image(
+                                decoded,
+                                img_max_cols,
+                                img_max_rows,
+                                app.theme,
+                                app.high_contrast,
+                                p.overlay_bg,
+                                mut v,
+                            )
+                        }
+                    }
+                } else {
+                    v.text("Empty image buffer", tui.TextOptions {
+                        foreground: p.muted
+                        background: p.overlay_bg
+                        italic: true
+                    })
+                }
+            } else if app.loading_images.contains(img_meta.url) {
+                let glyph = tui.kit.spinner_glyph(app.spinner_frame)
+                v.text("$glyph Loading image...", tui.TextOptions {
+                    foreground: p.accent
+                    background: p.overlay_bg
+                    bold: true
+                })
+            } else if app.article_image_errors.get_view(img_meta.url) is .Some(err) {
+                v.text("Failed to load image: ${ui_single_line(err)}", tui.TextOptions {
+                    foreground: p.warning
+                    background: p.overlay_bg
+                    cut: .Right
+                })
+                v.text(ui_single_line(img_meta.url), tui.TextOptions {
+                    foreground: p.link
+                    background: p.overlay_bg
+                    cut: .Right
+                })
+            } else {
+                v.text("Image not loaded — press o to open in browser", tui.TextOptions {
+                    foreground: p.muted
+                    background: p.overlay_bg
+                    italic: true
+                })
+            }
+
+            v.divider(tui.DividerOptions { foreground: p.border, background: p.overlay_bg })
+            v.text("$dims_prefix${ui_single_line(img_meta.url)}", tui.TextOptions {
+                foreground: p.link
+                background: p.overlay_bg
+                cut: .Right
+            })
+            v.text("←/→ or h/l step · o open in browser · y copy URL · i/Esc close", tui.TextOptions {
+                foreground: p.muted
+                background: p.overlay_bg
+                italic: true
+                cut: .Right
+            })
+        } else {
+            v.text("Image Lightbox", tui.TextOptions {
+                foreground: p.accent
+                background: p.overlay_bg
+                bold: true
+            })
+            v.divider(tui.DividerOptions { foreground: p.border, background: p.overlay_bg })
+            v.text("No images in this article", tui.TextOptions {
+                foreground: p.muted
+                background: p.overlay_bg
+                italic: true
+            })
+            v.divider(tui.DividerOptions { foreground: p.border, background: p.overlay_bg })
+            v.text("i/Esc close", tui.TextOptions {
+                foreground: p.muted
+                background: p.overlay_bg
+                italic: true
+            })
+        }
+    }
+    v.on_backdrop_click(Msg.CloseOverlay)
+}
+
+// --- Inline Article Image Block & Truecolor Halfblock Renderer ---
+
+priv fn ui_draw_article_image_block(
+    app: App,
+    art: ArticleText,
+    img_idx: u64,
+    col_w: u64,
+    rem_rows: u64,
+    p: Palette,
+    mut v: tui.View<Msg>,
+) -> u64 {
+    if rem_rows == 0 || img_idx >= art.images.len() {
+        return 0
+    }
+    let img_meta = art.images[img_idx]
+    let total = art.images.len()
+    let alt_clean = ui_single_line(img_meta.alt)
+    let alt_label = if !alt_clean.is_empty() {
+        alt_clean
+    } else {
+        let host = ui_url_host(img_meta.url)
+        if !host.is_empty() { host } else { "image" }
+    }
+    let alt_short = ui_truncate_text(alt_label, 36)
+
+    if !app.inline_images {
+        v.text("[IMG ${img_idx + 1}/$total] $alt_short (press I to show, i for lightbox)", tui.TextOptions {
+            foreground: p.muted
+            background: p.bg
+            italic: true
+            cut: .Right
+        })
+        return 1
+    }
+
+    if app.article_images.get_view(img_meta.url) is .Some(decoded) {
+        let max_cols = if col_w > 4 { std.num.min<u64>(col_w - 4, 68) } else { 1 }
+        if rem_rows >= 2 && decoded.width > 0 && decoded.height > 0 {
+            let max_rows = std.num.min<u64>(12, rem_rows - 1)
+            let drawn_rows: u64 = 0
+            v.col(tui.Box {
+                width: .Fill
+                border: .LeftThin
+                border_color: p.border
+                padding: tui.Insets { left: 1 }
+                background: p.bg
+                clip: true
+            }) { mut v =>
+                drawn_rows = ui_draw_halfblock_image(
+                    decoded,
+                    max_cols,
+                    max_rows,
+                    app.theme,
+                    app.high_contrast,
+                    p.bg,
+                    mut v,
+                )
+                v.text("[IMG ${img_idx + 1}/$total] $alt_short · ${decoded.width}x${decoded.height} · press i for lightbox", tui.TextOptions {
+                    foreground: p.muted
+                    background: p.bg
+                    italic: true
+                    cut: .Right
+                })
+            }
+            return drawn_rows + 1
+        }
+        v.text("[IMG ${img_idx + 1}/$total] $alt_short · ${decoded.width}x${decoded.height} · press i for lightbox", tui.TextOptions {
+            foreground: p.muted
+            background: p.bg
+            italic: true
+            cut: .Right
+        })
+        return 1
+    }
+
+    if app.loading_images.contains(img_meta.url) {
+        let glyph = tui.kit.spinner_glyph(app.spinner_frame)
+        v.text("$glyph Loading image ${img_idx + 1}/$total ($alt_short)...", tui.TextOptions {
+            foreground: p.accent
+            background: p.bg
+            cut: .Right
+        })
+        return 1
+    }
+
+    if app.article_image_errors.get_view(img_meta.url) is .Some(err) {
+        v.text("[IMG ${img_idx + 1} failed: ${ui_single_line(err)}] (press i/o to view in browser)", tui.TextOptions {
+            foreground: p.warning
+            background: p.bg
+            cut: .Right
+        })
+        return 1
+    }
+
+    v.text("[IMG ${img_idx + 1}/$total] $alt_short", tui.TextOptions {
+        foreground: p.muted
+        background: p.bg
+        italic: true
+        cut: .Right
+    })
+    1
+}
+
+/// Computes aspect-preserving `(target_cols, target_rows)` in terminal cells
+/// where each cell displays 1x2 vertical pixels (`▀`).
+priv fn ui_halfblock_target_size(img_w: u64, img_h: u64, max_cols: u64, max_rows: u64) -> (u64, u64) {
+    if img_w == 0 || img_h == 0 || max_cols == 0 || max_rows == 0 {
+        return (0, 0)
+    }
+    let max_px_w = max_cols
+    let max_px_h = max_rows * 2
+    if img_w <= max_px_w && img_h <= max_px_h {
+        let cols = std.num.clamp<u64>(img_w, 1, max_cols)
+        let rows = std.num.clamp<u64>((img_h + 1) / 2, 1, max_rows)
+        return (cols, rows)
+    }
+    let px_w: u64 = 1
+    let px_h: u64 = 1
+    if img_w * max_px_h >= img_h * max_px_w {
+        px_w = max_px_w
+        px_h = std.num.max<u64>(1, (img_h * max_px_w) / img_w)
+    } else {
+        px_h = max_px_h
+        px_w = std.num.max<u64>(1, (img_w * max_px_h) / img_h)
+    }
+    let cols = std.num.clamp<u64>(px_w, 1, max_cols)
+    let rows = std.num.clamp<u64>((px_h + 1) / 2, 1, max_rows)
+    (cols, rows)
+}
+
+/// Renders a decoded RGBA8 image as halfblock (`▀`) terminal cells inside `(max_cols, max_rows)`.
+/// Returns the number of terminal rows emitted.
+priv fn ui_draw_halfblock_image(
+    img: DecodedImage,
+    max_cols: u64,
+    max_rows: u64,
+    theme: ThemeId,
+    high_contrast: bool,
+    canvas_bg: ui.tokens.PackedColor,
+    mut v: tui.View<Msg>,
+) -> u64 {
+    let sw = img.width.to_u64()
+    let sh = img.height.to_u64()
+    if sw == 0 || sh == 0 || img.pixels.is_empty() {
+        return 0
+    }
+    let (target_cols, target_rows) = ui_halfblock_target_size(sw, sh, max_cols, max_rows)
+    if target_cols == 0 || target_rows == 0 {
+        return 0
+    }
+    let target_px_h = if sh < target_rows * 2 { sh } else { target_rows * 2 }
+    let (bg_r, bg_g, bg_b) = ui_unpack_bg_rgb(canvas_bg)
+
+    for row in 0..target_rows {
+        let top_y = row * 2
+        let bot_y = top_y + 1
+        v.rich(tui.TextOptions {
+            width: .fixed(target_cols.to_u16())
+            height: .fixed(1)
+            background: canvas_bg
+        }) { mut v =>
+            let run_fg = canvas_bg
+            let run_bg = canvas_bg
+            let run_len: u64 = 0
+            for col in 0..target_cols {
+                let (tr, tg, tb) = ui_sample_box_rgb(img, col, top_y, target_cols, target_px_h, bg_r, bg_g, bg_b)
+                let fg = ui_pixel_to_packed(tr, tg, tb, theme, high_contrast)
+                let bg = if bot_y < target_px_h {
+                    let (br, bgc, bb) = ui_sample_box_rgb(img, col, bot_y, target_cols, target_px_h, bg_r, bg_g, bg_b)
+                    ui_pixel_to_packed(br, bgc, bb, theme, high_contrast)
+                } else {
+                    canvas_bg
+                }
+
+                if run_len == 0 {
+                    run_fg = fg
+                    run_bg = bg
+                    run_len = 1
+                } else if fg == run_fg && bg == run_bg {
+                    run_len += 1
+                } else {
+                    v.span(ui_repeat_halfblock(run_len), tui.Style { foreground: run_fg, background: run_bg })
+                    run_fg = fg
+                    run_bg = bg
+                    run_len = 1
+                }
+            }
+            if run_len > 0 {
+                v.span(ui_repeat_halfblock(run_len), tui.Style { foreground: run_fg, background: run_bg })
+            }
+        }
+    }
+    target_rows
+}
+
+priv fn ui_unpack_bg_rgb(bg: ui.tokens.PackedColor) -> (u8, u8, u8) {
+    if bg.tag() == ui.tokens.COLOR_TAG_RGB {
+        let raw = bg.raw()
+        let r = ((raw >> 16) & 255).to_u8()
+        let g = ((raw >> 8) & 255).to_u8()
+        let b = (raw & 255).to_u8()
+        return (r, g, b)
+    }
+    (0, 0, 0)
+}
+
+priv fn ui_sample_box_rgb(
+    img: DecodedImage,
+    dx: u64,
+    dy: u64,
+    dst_w: u64,
+    dst_h: u64,
+    bg_r: u8,
+    bg_g: u8,
+    bg_b: u8,
+) -> (u8, u8, u8) {
+    let sw = img.width.to_u64()
+    let sh = img.height.to_u64()
+    let sx0 = (dx * sw) / dst_w
+    let sx1_raw = ((dx + 1) * sw) / dst_w
+    let sx1 = std.num.min<u64>(sw, if sx1_raw > sx0 { sx1_raw } else { sx0 + 1 })
+    let sy0 = (dy * sh) / dst_h
+    let sy1_raw = ((dy + 1) * sh) / dst_h
+    let sy1 = std.num.min<u64>(sh, if sy1_raw > sy0 { sy1_raw } else { sy0 + 1 })
+
+    let span_x = sx1 - sx0
+    let span_y = sy1 - sy0
+    let step_x: u64 = if span_x > 4 { span_x / 4 } else { 1 }
+    let step_y: u64 = if span_y > 4 { span_y / 4 } else { 1 }
+
+    let sum_r: u64 = 0
+    let sum_g: u64 = 0
+    let sum_b: u64 = 0
+    let count: u64 = 0
+    let px_len = img.pixels.len()
+
+    let sy = sy0
+    while sy < sy1 {
+        let sx = sx0
+        while sx < sx1 {
+            let off = (sy * sw + sx) * 4
+            if off + 3 < px_len {
+                let pr = img.pixels[off].to_u64()
+                let pg = img.pixels[off + 1].to_u64()
+                let pb = img.pixels[off + 2].to_u64()
+                let pa = img.pixels[off + 3].to_u64()
+                if pa == 255 {
+                    sum_r += pr
+                    sum_g += pg
+                    sum_b += pb
+                } else {
+                    let inv = 255 - pa
+                    sum_r += (pr * pa + bg_r.to_u64() * inv) / 255
+                    sum_g += (pg * pa + bg_g.to_u64() * inv) / 255
+                    sum_b += (pb * pa + bg_b.to_u64() * inv) / 255
+                }
+                count += 1
+            }
+            sx += step_x
+        }
+        sy += step_y
+    }
+
+    if count == 0 {
+        return (bg_r, bg_g, bg_b)
+    }
+    ((sum_r / count).to_u8(), (sum_g / count).to_u8(), (sum_b / count).to_u8())
+}
+
+priv fn ui_nearest_ansi16(r: u8, g: u8, b: u8) -> u8 {
+    let pal_r: [i64; 16] = [0, 170, 0, 170, 0, 170, 0, 170, 85, 255, 85, 255, 85, 255, 85, 255]
+    let pal_g: [i64; 16] = [0, 0, 170, 85, 0, 0, 170, 170, 85, 85, 255, 255, 85, 85, 255, 255]
+    let pal_b: [i64; 16] = [0, 0, 0, 0, 170, 170, 170, 170, 85, 85, 85, 85, 255, 255, 255, 255]
+    let ri = r.to_i64()
+    let gi = g.to_i64()
+    let bi = b.to_i64()
+    let best_idx: u64 = 0
+    let best_dist: i64 = 1000000
+    for i in 0..16 {
+        let dr = ri - pal_r[i]
+        let dg = gi - pal_g[i]
+        let db = bi - pal_b[i]
+        let d = dr * dr + dg * dg + db * db
+        if d < best_dist {
+            best_dist = d
+            best_idx = i
+        }
+    }
+    best_idx.to_u8()
+}
+
+priv fn ui_boost_contrast_channel(c: u8) -> u8 {
+    let centered = c.to_i64() - 128
+    let boosted = (centered * 14) / 10 + 128
+    if boosted < 0 {
+        0
+    } else if boosted > 255 {
+        255
+    } else {
+        boosted.to_u8()
+    }
+}
+
+priv fn ui_pixel_to_packed(r: u8, g: u8, b: u8, theme: ThemeId, high_contrast: bool) -> ui.tokens.PackedColor {
+    if theme == .Ansi {
+        return ui.tokens.PackedColor.ansi(ui_nearest_ansi16(r, g, b))
+    }
+    if high_contrast {
+        return ui.tokens.PackedColor.rgb(
+            ui_boost_contrast_channel(r),
+            ui_boost_contrast_channel(g),
+            ui_boost_contrast_channel(b),
+        )
+    }
+    ui.tokens.PackedColor.rgb(r, g, b)
+}
+
+priv fn ui_repeat_halfblock(n: u64) -> str {
+    let out = std.text.with_capacity(n * 3)
+    for _i in 0..n {
+        out.push("▀")
+    }
+    out
+}
+
+priv fn ui_truncate_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    if max_bytes <= 1 {
+        return "…"
+    }
+    let cut = s.floor_char_boundary(max_bytes - 1)
+    let out = s[0..cut].clone()
+    out.push("…")
+    out
 }
 
 // --- Private Text, Rich-Span & Layout Helpers (prefixed with ui_) ---

@@ -639,4 +639,293 @@ test "in-view search comments permalink link picker actions and errors" {
     let restored = App.new(UserConfig {}, snap)
     assert restored.is_read("lobsters:s1")
     assert restored.theme == app.theme
+    assert restored.inline_images == true
+}
+
+priv fn app_test_article_with_images() -> ArticleText {
+    ArticleText {
+        title: "Visual Tour"
+        url: "https://blood.dev/visual"
+        text: "Intro\n[[PINCER_IMG:0]]\nMiddle\n[[PINCER_IMG:1]]\nEnd"
+        images: [
+            ArticleImage { url: "https://blood.dev/img1.png", alt: "Diagram 1" },
+            ArticleImage { url: "https://blood.dev/img2.jpg", alt: "Diagram 2" },
+        ]
+        links: []
+        word_count: 120
+        read_mins: 1
+    }
+}
+
+test "ArticleLoaded emits FetchArticleImage when inline_images is enabled and skips when disabled" {
+    // Enabled (default)
+    let app = app_test_make_app()
+    assert app.inline_images == true
+    let _ = app.start_initial_load()
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: app.stories_req_id
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+
+    let _ = app.handle_key(97, 0) // 'a'
+    let fx = app.apply_msg(move Msg.ArticleLoaded {
+        req_id: app.article_req_id
+        story_key: "lobsters:s1"
+        article: app_test_article_with_images()
+    })
+    assert fx.len() == 2
+    assert app.loading_images.contains("https://blood.dev/img1.png")
+    assert app.loading_images.contains("https://blood.dev/img2.jpg")
+    match fx[0] {
+        .FetchArticleImage { story_key, url, alt, .. } => {
+            assert story_key == "lobsters:s1"
+            assert url == "https://blood.dev/img1.png"
+            assert alt == "Diagram 1"
+        }
+        _ => assert false
+    }
+    match fx[1] {
+        .FetchArticleImage { story_key, url, alt, .. } => {
+            assert story_key == "lobsters:s1"
+            assert url == "https://blood.dev/img2.jpg"
+            assert alt == "Diagram 2"
+        }
+        _ => assert false
+    }
+
+    // Disabled via PersistedState
+    let app_off = App.new(UserConfig {}, PersistedState { inline_images: false })
+    assert app_off.inline_images == false
+    let _ = app_off.start_initial_load()
+    let _ = app_off.apply_msg(move Msg.StoriesLoaded {
+        req_id: app_off.stories_req_id
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+    let _ = app_off.handle_key(97, 0) // 'a'
+    let fx_off = app_off.apply_msg(move Msg.ArticleLoaded {
+        req_id: app_off.article_req_id
+        story_key: "lobsters:s1"
+        article: app_test_article_with_images()
+    })
+    assert fx_off.len() == 0
+    assert app_off.loading_images.len() == 0
+}
+
+test "ImageLoaded caches image clears loading and ImageFailed records error" {
+    let app = app_test_make_app()
+    let _ = app.start_initial_load()
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: app.stories_req_id
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+    let _ = app.handle_key(97, 0) // 'a'
+    let _ = app.apply_msg(move Msg.ArticleLoaded {
+        req_id: app.article_req_id
+        story_key: "lobsters:s1"
+        article: app_test_article_with_images()
+    })
+    assert app.loading_images.contains("https://blood.dev/img1.png")
+    assert app.loading_images.contains("https://blood.dev/img2.jpg")
+
+    // ImageFailed records error and clears loading_images
+    let fail_fx = app.apply_msg(move Msg.ImageFailed {
+        req_id: 10
+        story_key: "lobsters:s1"
+        url: "https://blood.dev/img2.jpg"
+        error: "HTTP 404"
+    })
+    assert fail_fx.len() == 0
+    assert !app.loading_images.contains("https://blood.dev/img2.jpg")
+    assert app.article_image_errors.lookup("https://blood.dev/img2.jpg") is .Some("HTTP 404")
+
+    // ImageLoaded caches decoded image and clears loading_images
+    let decoded = DecodedImage {
+        url: "https://blood.dev/img1.png"
+        alt: "Diagram 1"
+        width: 2
+        height: 2
+        pixels: [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]
+    }
+    let ok_fx = app.apply_msg(move Msg.ImageLoaded {
+        req_id: 9
+        story_key: "lobsters:s1"
+        image: decoded
+    })
+    assert ok_fx.len() == 0
+    assert !app.loading_images.contains("https://blood.dev/img1.png")
+    assert app.article_images.contains("https://blood.dev/img1.png")
+
+    // Re-opening the cached article queues only the uncached img2 (not already-cached img1)
+    let _ = app.handle_key(terminal.KEY_ESCAPE, 0) // back to List
+    assert app.view == .List
+    let reopen_fx = app.handle_key(97, 0) // 'a' -> cached article
+    assert reopen_fx.len() == 2 // SaveState + FetchArticleImage for img2
+    match reopen_fx[1] {
+        .FetchArticleImage { url, .. } => assert url == "https://blood.dev/img2.jpg"
+        _ => assert false
+    }
+    assert !app.article_image_errors.contains("https://blood.dev/img2.jpg")
+
+    // Image cache is bounded at 32 entries
+    for idx in 0..35 {
+        let u = "https://blood.dev/cap_$idx.png"
+        let _ = app.apply_msg(move Msg.ImageLoaded {
+            req_id: 100 + idx
+            story_key: "lobsters:s1"
+            image: DecodedImage { url: u, width: 1, height: 1, pixels: [0, 0, 0, 255] }
+        })
+    }
+    assert app.article_images.len() == 32
+}
+
+test "I toggles inline_images persists state and triggers fetch when re-enabled" {
+    let app = App.new(UserConfig {}, PersistedState { inline_images: false })
+    let _ = app.start_initial_load()
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: app.stories_req_id
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+    let _ = app.handle_key(97, 0) // 'a'
+    let loaded_fx = app.apply_msg(move Msg.ArticleLoaded {
+        req_id: app.article_req_id
+        story_key: "lobsters:s1"
+        article: app_test_article_with_images()
+    })
+    assert loaded_fx.len() == 0
+
+    // Press 'I' -> toggles ON, saves state, queues both uncached images
+    let on_fx = app.handle_key(73, 0)
+    assert app.inline_images == true
+    assert app.toast_text == "Inline images: ON"
+    assert on_fx.len() == 3
+    match on_fx[0] {
+        .SaveState { snapshot } => assert snapshot.inline_images == true
+        _ => assert false
+    }
+    match on_fx[1] {
+        .FetchArticleImage { url, .. } => assert url == "https://blood.dev/img1.png"
+        _ => assert false
+    }
+    match on_fx[2] {
+        .FetchArticleImage { url, .. } => assert url == "https://blood.dev/img2.jpg"
+        _ => assert false
+    }
+
+    // Press 'I' again -> toggles OFF, emits only SaveState
+    let off_fx = app.handle_key(73, 0)
+    assert app.inline_images == false
+    assert app.toast_text == "Inline images: OFF"
+    assert off_fx.len() == 1
+    match off_fx[0] {
+        .SaveState { snapshot } => assert snapshot.inline_images == false
+        _ => assert false
+    }
+
+    // PersistedState roundtrip preserves inline_images = false
+    let restored = App.new(UserConfig {}, app.to_persisted_state())
+    assert restored.inline_images == false
+}
+
+test "image lightbox navigation open copy close and empty-images toast" {
+    let app = App.new(UserConfig {}, PersistedState { inline_images: false })
+    let _ = app.start_initial_load()
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: app.stories_req_id
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+
+    // Empty-images article shows toast on 'i'
+    let _ = app.handle_key(97, 0) // 'a'
+    let _ = app.apply_msg(move Msg.ArticleLoaded {
+        req_id: app.article_req_id
+        story_key: "lobsters:s1"
+        article: ArticleText { title: "Text Only", url: "https://blood.dev/t", text: "Hello", images: [], word_count: 1, read_mins: 1 }
+    })
+    let empty_fx = app.handle_key(105, 0) // 'i'
+    assert empty_fx.len() == 0
+    assert app.overlay == .None
+    assert app.toast_text == "No images in this article"
+    assert app.current_lightbox_image().is_none()
+
+    // Reload with 2 images (inline_images == false so none queued yet)
+    let _ = app.handle_key(114, 0) // 'r'
+    let _ = app.apply_msg(move Msg.ArticleLoaded {
+        req_id: app.article_req_id
+        story_key: "lobsters:s1"
+        article: app_test_article_with_images()
+    })
+
+    // 'i' opens ImageLightbox and queues uncached images
+    let open_fx = app.handle_key(105, 0)
+    assert app.overlay == .ImageLightbox
+    assert app.lightbox_idx == 0
+    assert open_fx.len() == 2
+    if app.current_lightbox_image() is .Some(img) {
+        assert img.url == "https://blood.dev/img1.png"
+    } else {
+        assert false
+    }
+
+    // 'l' steps forward (0 -> 1 -> 0 wrap)
+    let _ = app.handle_key(108, 0) // 'l'
+    assert app.lightbox_idx == 1
+    if app.current_lightbox_image() is .Some(img) {
+        assert img.url == "https://blood.dev/img2.jpg"
+    } else {
+        assert false
+    }
+
+    // 'o' opens current image URL in browser
+    let o_fx = app.handle_key(111, 0)
+    assert o_fx.len() == 1
+    match o_fx[0] {
+        .OpenBrowser { url } => assert url == "https://blood.dev/img2.jpg"
+        _ => assert false
+    }
+
+    // 'y' copies current image URL
+    let y_fx = app.handle_key(121, 0)
+    assert y_fx.len() == 1
+    match y_fx[0] {
+        .CopyClipboard { text, label } => {
+            assert text == "https://blood.dev/img2.jpg"
+            assert label == "image URL"
+        }
+        _ => assert false
+    }
+
+    // 'l' wraps 1 -> 0, 'h' wraps 0 -> 1, mouse scroll wraps too
+    let _ = app.handle_key(108, 0) // 'l' -> 0
+    assert app.lightbox_idx == 0
+    let _ = app.handle_key(104, 0) // 'h' -> 1
+    assert app.lightbox_idx == 1
+    let _ = app.handle_scroll(ScrollInput { down: true, in_preview: false }) // 1 -> 0
+    assert app.lightbox_idx == 0
+    let _ = app.handle_scroll(ScrollInput { down: false, in_preview: false }) // 0 -> 1
+    assert app.lightbox_idx == 1
+
+    // 'i' closes lightbox
+    let _ = app.handle_key(105, 0)
+    assert app.overlay == .None
+
+    // Reopen and close via Esc
+    let _ = app.handle_key(105, 0)
+    assert app.overlay == .ImageLightbox
+    let _ = app.handle_key(terminal.KEY_ESCAPE, 0)
+    assert app.overlay == .None
 }

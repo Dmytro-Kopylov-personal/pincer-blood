@@ -20,7 +20,8 @@ Rewriting `pincer-cli` in Blood demonstrates several architectural improvements 
   - `tui` + `terminal` (declarative retained-frame TUI, mouse hit-testing, `WakeChannel`, `TestApp`)
   - `http` (`Client.Host`, `Client.execute_all` parallel keep-alive fetching, `Client.Redirects`, `Client.Decompress`, `Client.Stub`)
   - `xml` (streaming XML 1.0 scanner for RSS 2.0 & Atom)
-  - `pdf` (pure-Blood PDF text extraction)
+  - `pdf` (pure-Blood PDF text extraction, with optional `pdftotext` fallback)
+  - `image` (pure-Blood PNG/JPEG/GIF/WebP decoding, alpha flattening, and resizing for truecolor halfblock inline images & lightbox)
   - `std.json` (`@derive(std.Json)` + allocation-free `std.json.Cursor`)
   - `std.tasks` (`scope`/`fork` + typed `Channel`/`Sink` worker pool)
 
@@ -30,7 +31,7 @@ Rewriting `pincer-cli` in Blood demonstrates several architectural improvements 
 - **Views & Layout:** Compact (1-line) & Cozy (2-line cards with heat bars & tag chips, `v`), live **Split-Pane Preview** (`w` on `100+` col terminals, `{`/`}` or wheel scroll), Paged & Infinite scroll (`m`, `[`/`]`).
 - **Search, Bookmarks & Read Tracking:** Local live filter (`/`), Global **HN Algolia search** (`S`), bookmarks (`s` save, `B` view), read markers (`✓`, `u` hide read), persisted to `~/.local/state/pincer/state-v2.json`.
 - **Threaded Comments:** Rainbow vertical guide rails (`│`), `OP` badge, subtree folding (`z`), root jumps (`J`/`K`), parent jump (`P`), high-score jump (`H`), comment search (`/` + `n`), inline link picker (`L`), permalink copy/open (`y`/`c`).
-- **Article & PDF Reader (`a`):** Centered 86-column reading view with metadata header, reading time & `%` progress, HTML/plain-text/PDF extraction, in-article search (`/` + `n`), and link picker (`L`).
+- **Article & PDF Reader (`a`):** Centered 86-column reading view with metadata header, reading time & `%` progress, HTML/plain-text/PDF extraction (`pdftotext` when installed + pure-Blood `pkg/pdf`), **inline truecolor halfblock images** (live toggle `I`) + **full-screen image lightbox** (`i`, step with `h`/`l` or `←`/`→`, `o` browser, `y` copy URL), in-article search (`/` + `n`), and link picker (`L`).
 - **10 Built-in Themes (`T`):** `dark`, `pincer`, `catppuccin`, `tokyo-night`, `gruvbox`, `rose-pine`, `nord`, `dracula`, `light`, `ansi` (strictly 16-color) + high-contrast mode, with a live-preview Theme Picker modal with color swatches.
 - **Native OS Integration:** Open links/threads in browser (`o`/`b`/`c`) and copy URLs to system clipboard (`y`/`Y`).
 

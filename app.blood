@@ -3,6 +3,7 @@ namespace pincer
 priv const APP_MAX_STORY_CACHE: u64 = 32
 priv const APP_MAX_DETAIL_CACHE: u64 = 64
 priv const APP_MAX_ARTICLE_CACHE: u64 = 32
+priv const APP_MAX_IMAGE_CACHE: u64 = 32
 priv const APP_MAX_READ_KEYS: u64 = 2000
 priv const APP_TOAST_DURATION_TICKS: u64 = 30
 
@@ -67,6 +68,12 @@ pub struct App {
     article: Option<ArticleText> = .None
     article_scroll: u64 = 0
     article_search: str = ""
+    inline_images: bool = true
+    article_images: Map<str, DecodedImage> = Map.new()
+    article_image_errors: Map<str, str> = Map.new()
+    loading_images: Set<str> = Set.new()
+    lightbox_idx: u64 = 0
+    image_req_id: u64 = 0
 
     // Link picker state
     picker_links: Vec<ArticleLink> = []
@@ -147,6 +154,7 @@ pub fn App.new(cfg: UserConfig, persisted: PersistedState) -> App {
         split_pane: persisted.split_pane || cfg.split_pane
         hide_read: persisted.hide_read
         high_contrast: persisted.high_contrast || cfg.high_contrast
+        inline_images: persisted.inline_images
         bookmarks: persisted.bookmarks.clone()
         read_keys: read_keys
         read_order: read_order
@@ -202,6 +210,7 @@ pub fn App.to_persisted_state(app: App) -> PersistedState {
         split_pane: app.split_pane
         hide_read: app.hide_read
         high_contrast: app.high_contrast
+        inline_images: app.inline_images
         read_keys: app.read_order.clone()
         bookmarks: app.bookmarks.clone()
     }
@@ -295,6 +304,15 @@ pub fn App.selected_comment(app: App) -> Option<Comment> {
     let vis = app.visible_comment_indices()
     if app.comment_selected < vis.len() {
         .Some(app.comments[vis[app.comment_selected]].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn App.current_lightbox_image(app: App) -> Option<ArticleImage> {
+    let .Some(art) = app.article else { return .None }
+    if app.lightbox_idx < art.images.len() {
+        .Some(art.images[app.lightbox_idx].clone())
     } else {
         .None
     }
@@ -422,19 +440,41 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
         .ArticleLoaded { req_id, story_key, article } => {
             if req_id != app.article_req_id { return [] }
             app.loading_article = false
-            app_cache_put_article(mut app.article_cache, story_key, article.clone())
+            app_cache_put_article(mut app.article_cache, story_key.clone(), article.clone())
             let wc = article.word_count
             let mins = article.read_mins
+            let effects: Vec<Effect> = if app.inline_images && !article.images.is_empty() {
+                app_queue_article_images(mut app, story_key, article)
+            } else {
+                []
+            }
             app.article = .Some(article)
             app.article_scroll = 0
+            app.lightbox_idx = 0
             app_set_status(mut app, .Info, "Article ($wc words, ~$mins min read)")
-            []
+            effects
         }
         .ArticleFailed { req_id, story_key, error } => {
             let _ = story_key
             if req_id != app.article_req_id { return [] }
             app.loading_article = false
             app_set_status(mut app, .Error, "Failed to load article: $error")
+            []
+        }
+        .ImageLoaded { req_id, story_key, image } => {
+            let _ = req_id
+            let _ = story_key
+            let url = image.url.clone()
+            let _ = app.loading_images.remove(url)
+            let _ = app.article_image_errors.remove(url)
+            app_cache_put_image(mut app.article_images, move url, move image)
+            []
+        }
+        .ImageFailed { req_id, story_key, url, error } => {
+            let _ = req_id
+            let _ = story_key
+            let _ = app.loading_images.remove(url)
+            app.article_image_errors.insert(move url, move error)
             []
         }
         .SearchLoaded { req_id, query, stories } => {
@@ -579,6 +619,10 @@ pub fn App.handle_scroll(mut app: App, input: ScrollInput) -> Vec<Effect> {
         } else if app.picker_idx > 0 {
             app.picker_idx -= 1
         }
+        return []
+    }
+    if app.overlay == .ImageLightbox {
+        app_step_lightbox(mut app, down)
         return []
     }
     if app.overlay != .None {
@@ -796,6 +840,40 @@ priv fn app_handle_overlay_key(mut app: App, code: u32) -> Vec<Effect> {
             }
             if code == terminal.KEY_ESCAPE || code == 113 {
                 app.overlay = .None
+                return []
+            }
+            []
+        }
+        .ImageLightbox => {
+            if code == 105 || code == terminal.KEY_ESCAPE || code == 113 {
+                // 'i', Esc, 'q'
+                app.overlay = .None
+                return []
+            }
+            if code == 104 || code == terminal.KEY_LEFT || code == 107 || code == terminal.KEY_UP {
+                app_step_lightbox(mut app, false)
+                return []
+            }
+            if code == 108 || code == terminal.KEY_RIGHT || code == 106 || code == terminal.KEY_DOWN {
+                app_step_lightbox(mut app, true)
+                return []
+            }
+            if code == 111 {
+                // 'o' - open current image URL in browser
+                if app.current_lightbox_image() is .Some(img) {
+                    if !img.url.is_empty() {
+                        return [Effect.OpenBrowser { url: img.url }]
+                    }
+                }
+                return []
+            }
+            if code == 121 {
+                // 'y' - copy current image URL
+                if app.current_lightbox_image() is .Some(img) {
+                    if !img.url.is_empty() {
+                        return [Effect.CopyClipboard { text: img.url, label: "image URL" }]
+                    }
+                }
                 return []
             }
             []
@@ -1249,6 +1327,41 @@ priv fn app_handle_comments_key(mut app: App, code: u32) -> Vec<Effect> {
         return []
     }
 
+    // Toggle inline images: 'I'
+    if code == 73 {
+        app.inline_images = !app.inline_images
+        let msg = if app.inline_images { "Inline images: ON" } else { "Inline images: OFF" }
+        app_set_toast(mut app, msg, false)
+        let effects: Vec<Effect> = [app_make_save_effect(app)]
+        if app.inline_images {
+            let art_opt = app.article.clone()
+            if art_opt is .Some(art) {
+                if !art.images.is_empty() {
+                    let sk = app_current_article_story_key(app)
+                    app_queue_article_images_into(mut app, sk, art, mut effects)
+                }
+            }
+        }
+        return effects
+    }
+
+    // Open image lightbox: 'i'
+    if code == 105 {
+        let art_opt = app.article.clone()
+        if art_opt is .Some(art) {
+            if !art.images.is_empty() {
+                if app.lightbox_idx >= art.images.len() {
+                    app.lightbox_idx = 0
+                }
+                app.overlay = .ImageLightbox
+                let sk = app_current_article_story_key(app)
+                return app_queue_article_images(mut app, sk, art)
+            }
+        }
+        app_set_toast(mut app, "No images in this article", false)
+        return []
+    }
+
     // Link picker: 'L'
     if code == 76 {
         let links: Vec<ArticleLink> = []
@@ -1376,6 +1489,41 @@ priv fn app_handle_article_key(mut app: App, code: u32) -> Vec<Effect> {
         if !app.article_search.is_empty() {
             app_jump_article_search(mut app, false)
         }
+        return []
+    }
+
+    // Toggle inline images: 'I'
+    if code == 73 {
+        app.inline_images = !app.inline_images
+        let msg = if app.inline_images { "Inline images: ON" } else { "Inline images: OFF" }
+        app_set_toast(mut app, msg, false)
+        let effects: Vec<Effect> = [app_make_save_effect(app)]
+        if app.inline_images {
+            let art_opt = app.article.clone()
+            if art_opt is .Some(art) {
+                if !art.images.is_empty() {
+                    let sk = app_current_article_story_key(app)
+                    app_queue_article_images_into(mut app, sk, art, mut effects)
+                }
+            }
+        }
+        return effects
+    }
+
+    // Open image lightbox: 'i'
+    if code == 105 {
+        let art_opt = app.article.clone()
+        if art_opt is .Some(art) {
+            if !art.images.is_empty() {
+                if app.lightbox_idx >= art.images.len() {
+                    app.lightbox_idx = 0
+                }
+                app.overlay = .ImageLightbox
+                let sk = app_current_article_story_key(app)
+                return app_queue_article_images(mut app, sk, art)
+            }
+        }
+        app_set_toast(mut app, "No images in this article", false)
         return []
     }
 
@@ -1616,9 +1764,13 @@ priv fn app_open_article_for_story(mut app: App, story: Story, bypass_cache: boo
     app.active_story = .Some(story.clone())
     app.article_scroll = 0
     app.article_search = ""
+    app.lightbox_idx = 0
 
     if !bypass_cache {
         if app.article_cache.lookup(key) is .Some(art) {
+            if app.inline_images && !art.images.is_empty() {
+                app_queue_article_images_into(mut app, key, art, mut effects)
+            }
             app.article = .Some(art)
             app.loading_article = false
             app.article_req_id = app_alloc_req_id(mut app)
@@ -1647,14 +1799,20 @@ priv fn app_open_article_url(mut app: App, url: str, label: str, bypass_cache: b
     app.view = .Article
     app.article_scroll = 0
     app.article_search = ""
+    app.lightbox_idx = 0
 
     if !bypass_cache {
         if app.article_cache.lookup(key) is .Some(art) {
+            let effects: Vec<Effect> = if app.inline_images && !art.images.is_empty() {
+                app_queue_article_images(mut app, key, art)
+            } else {
+                []
+            }
             app.article = .Some(art)
             app.loading_article = false
             app.article_req_id = app_alloc_req_id(mut app)
             app_set_status(mut app, .Info, "Article loaded (cached)")
-            return []
+            return effects
         }
     }
 
@@ -1682,6 +1840,57 @@ priv fn app_article_or_story_url(app: App) -> str {
         return st.target_url()
     }
     ""
+}
+
+priv fn app_current_article_story_key(app: App) -> str {
+    if app.active_story is .Some(st) {
+        return st.key()
+    }
+    if app.article is .Some(art) {
+        if !art.url.is_empty() {
+            return "link:${art.url}"
+        }
+    }
+    ""
+}
+
+priv fn app_queue_article_images_into(mut app: App, story_key: str, article: ArticleText, mut effects: Vec<Effect>) {
+    let limit = if article.images.len() < MAX_ARTICLE_IMAGES { article.images.len() } else { MAX_ARTICLE_IMAGES }
+    for i in 0..limit {
+        let img = article.images[i]
+        if img.url.is_empty() { continue }
+        if app.article_images.contains(img.url) || app.loading_images.contains(img.url) {
+            continue
+        }
+        app.loading_images.insert(img.url.clone())
+        let _ = app.article_image_errors.remove(img.url)
+        let req_id = app_alloc_req_id(mut app)
+        app.image_req_id = req_id
+        effects.push(Effect.FetchArticleImage {
+            req_id: req_id
+            story_key: story_key.clone()
+            url: img.url.clone()
+            alt: img.alt.clone()
+        })
+    }
+}
+
+priv fn app_queue_article_images(mut app: App, story_key: str, article: ArticleText) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    app_queue_article_images_into(mut app, story_key, article, mut effects)
+    effects
+}
+
+priv fn app_step_lightbox(mut app: App, forward: bool) {
+    let .Some(art) = app.article else { return }
+    let n = art.images.len()
+    if n == 0 { return }
+    let cur = if app.lightbox_idx < n { app.lightbox_idx } else { 0 }
+    if forward {
+        app.lightbox_idx = (cur + 1) % n
+    } else {
+        app.lightbox_idx = (cur + n - 1) % n
+    }
 }
 
 // --- Scroll & Selection Sync ---
@@ -1802,6 +2011,16 @@ priv fn app_cache_put_article(mut m: Map<str, ArticleText>, move key: str, move 
     if m.contains(key) {
         let _ = m.shift_remove(key)
     } else if m.len() >= APP_MAX_ARTICLE_CACHE {
+        let oldest = m.keys_view()[0].clone()
+        let _ = m.shift_remove(oldest)
+    }
+    m.insert(move key, move val)
+}
+
+priv fn app_cache_put_image(mut m: Map<str, DecodedImage>, move key: str, move val: DecodedImage) {
+    if m.contains(key) {
+        let _ = m.shift_remove(key)
+    } else if m.len() >= APP_MAX_IMAGE_CACHE {
         let oldest = m.keys_view()[0].clone()
         let _ = m.shift_remove(oldest)
     }

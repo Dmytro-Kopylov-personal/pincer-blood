@@ -157,10 +157,17 @@ priv fn main_execute_effect(
             }
         }
         .FetchArticle { req_id, story_key, url, fallback_title, self_text } => {
-            let res = try fetch_article(url, fallback_title, self_text)
+            let res = try fetch_article_with_pdf_fallback(url, fallback_title, self_text)
             match res {
                 .Ok(article) => main_send_msg(out, waker, .ArticleLoaded { req_id, story_key, article })
                 .Err(err) => main_send_msg(out, waker, .ArticleFailed { req_id, story_key, error: err.message() })
+            }
+        }
+        .FetchArticleImage { req_id, story_key, url, alt } => {
+            let res = try fetch_article_image(url, alt)
+            match res {
+                .Ok(image) => main_send_msg(out, waker, .ImageLoaded { req_id, story_key, image })
+                .Err(err) => main_send_msg(out, waker, .ImageFailed { req_id, story_key, url, error: err.message() })
             }
         }
         .SearchAlgolia { req_id, query } => {

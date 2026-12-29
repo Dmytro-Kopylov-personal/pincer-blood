@@ -250,6 +250,45 @@ pub fn comment_permalink_url(feed: Feed, story_short_id: str, comment_short_id: 
     }
 }
 
+/// Sentinel prefix placed on its own line in extracted article text to mark
+/// where an inline image belongs (`[[PINCER_IMG:0]]`).
+pub const ARTICLE_IMAGE_MARKER_PREFIX: str = "[[PINCER_IMG:"
+
+/// Maximum number of images extracted per article.
+pub const MAX_ARTICLE_IMAGES: u64 = 8
+
+/// Parses an inline image marker line (`[[PINCER_IMG:N]]`) into its 0-based index.
+pub fn parse_article_image_marker(line: str) -> Option<u64> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with(ARTICLE_IMAGE_MARKER_PREFIX) || !trimmed.ends_with("]]") {
+        return .None
+    }
+    let start = ARTICLE_IMAGE_MARKER_PREFIX.len()
+    let end = trimmed.len() - 2
+    if end <= start {
+        return .None
+    }
+    let digits: view str = trimmed[start..end]
+    (try std.num.parse_u64(digits)).ok()
+}
+
+/// Metadata for an image referenced inside a readable article.
+@derive(Eq)
+pub struct ArticleImage {
+    url: str
+    alt: str = ""
+}
+
+/// Decoded, bounded RGBA8 image ready for halfblock inline or lightbox rendering.
+@derive(Eq)
+pub struct DecodedImage {
+    url: str
+    alt: str = ""
+    width: u32 = 0
+    height: u32 = 0
+    pixels: Vec<u8> = []
+}
+
 /// Extracted link for the inline link picker (`L`).
 @derive(Eq)
 pub struct ArticleLink {
@@ -263,6 +302,7 @@ pub struct ArticleText {
     title: str = ""
     url: str = ""
     text: str = ""
+    images: Vec<ArticleImage> = []
     links: Vec<ArticleLink> = []
     word_count: u64 = 0
     read_mins: u64 = 1
@@ -404,6 +444,7 @@ pub enum OverlayMode {
     Help
     ThemePicker
     LinkPicker
+    ImageLightbox
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -449,6 +490,7 @@ pub enum Effect {
     FetchStories { req_id: u64, feed: Feed, page: u64, append: bool, rss_feeds: Vec<RssFeedSource> }
     FetchDetail { req_id: u64, feed: Feed, short_id: str, story_key: str, preview: bool }
     FetchArticle { req_id: u64, story_key: str, url: str, fallback_title: str, self_text: str }
+    FetchArticleImage { req_id: u64, story_key: str, url: str, alt: str }
     SearchAlgolia { req_id: u64, query: str }
     OpenBrowser { url: str }
     CopyClipboard { text: str, label: str }
@@ -469,6 +511,8 @@ pub enum Msg {
     DetailFailed { req_id: u64, story_key: str, preview: bool, error: str }
     ArticleLoaded { req_id: u64, story_key: str, article: ArticleText }
     ArticleFailed { req_id: u64, story_key: str, error: str }
+    ImageLoaded { req_id: u64, story_key: str, image: DecodedImage }
+    ImageFailed { req_id: u64, story_key: str, url: str, error: str }
     SearchLoaded { req_id: u64, query: str, stories: Vec<Story> }
     SearchFailed { req_id: u64, query: str, error: str }
     ActionToast { text: str, is_error: bool }
@@ -484,6 +528,7 @@ pub struct PersistedState {
     split_pane: bool = false
     hide_read: bool = false
     high_contrast: bool = false
+    inline_images: bool = true
     read_keys: Vec<str> = []
     bookmarks: Vec<Story> = []
 }

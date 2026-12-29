@@ -477,3 +477,189 @@ test "story detail edge cases: deleted parent with reply, invalid id, rss empty"
         assert detail.comments[1].comment_plain == "Still here!"
     }
 }
+
+priv fn api_test_push_xref_entry(mut b: std.bytes.Bytes, offset: u64) {
+    let digits = "$offset"
+    let pad: u64 = if digits.len() < 10 { 10 - digits.len() } else { 0 }
+    for _ in 0..pad {
+        b.push_byte('0')
+    }
+    b.push_str(digits)
+    b.push_str(" 00000 n \n")
+}
+
+priv fn api_test_build_minimal_pdf(text: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("%PDF-1.4\n")
+
+    let off1 = b.len()
+    b.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    let off2 = b.len()
+    b.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+
+    let off3 = b.len()
+    b.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n")
+
+    let off4 = b.len()
+    b.push_str("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+
+    let stream = "BT /F1 12 Tf 72 720 Td ($text) Tj ET\n"
+    let off5 = b.len()
+    b.push_str("5 0 obj\n<< /Length ${stream.len()} >>\nstream\n")
+    b.push_str(stream)
+    b.push_str("endstream\nendobj\n")
+
+    let xref_offset = b.len()
+    b.push_str("xref\n0 6\n0000000000 65535 f \n")
+    api_test_push_xref_entry(mut b, off1)
+    api_test_push_xref_entry(mut b, off2)
+    api_test_push_xref_entry(mut b, off3)
+    api_test_push_xref_entry(mut b, off4)
+    api_test_push_xref_entry(mut b, off5)
+
+    b.push_str("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n$xref_offset\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "article HTML extracts bounded images, resolves URLs, injects markers, and neutralizes forged markers" {
+    let html_page = r#"<!doctype html>
+<html>
+<head><title>Visual Benchmarks &amp; Diagrams</title></head>
+<body>
+  <nav><img src="/nav-logo.png" alt="Nav Logo"></nav>
+  <article>
+    <h1>Benchmarking Pure Blood Code</h1>
+    <p>This article walks through memory throughput and decoding performance across multiple workloads in detail.</p>
+    <IMG src="/img/chart.png" alt="Throughput &amp; Latency Chart">
+    <p>Next we inspect the architecture diagram hosted on our content delivery network for remote readers.</p>
+    <img src="https://cdn.example.com/pic.jpg" alt="Architecture Diagram" />
+    <img src="/icons/vector.svg" alt="Vector Icon" />
+    <img src="data:image/png;base64,AAAA" alt="Inline Data URI" />
+    <img src="https://tracker.example/pixel.gif" width="1" height="1" alt="Tracker" />
+    <img src="/img/chart.png" alt="Duplicate Chart" />
+    <p>Untrusted user text trying to spoof [[PINCER_IMG:99]] inside the article body.</p>
+  </article>
+</body>
+</html>"#
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/posts/bench", 200, html_page)
+        let art = fetch_article("https://blog.example/posts/bench", "Fallback", "")?
+        assert art.title == "Visual Benchmarks & Diagrams"
+        assert art.images.len() == 2
+
+        assert art.images[0].url == "https://blog.example/img/chart.png"
+        assert art.images[0].alt == "Throughput & Latency Chart"
+        assert art.images[1].url == "https://cdn.example.com/pic.jpg"
+        assert art.images[1].alt == "Architecture Diagram"
+
+        assert art.text.contains("[[PINCER_IMG:0]]")
+        assert art.text.contains("[[PINCER_IMG:1]]")
+        assert !art.text.contains("[[PINCER_IMG:99]]")
+
+        let found_markers: Vec<u64> = []
+        let lines = art.text.lines()
+        for i in 0..lines.len() {
+            if parse_article_image_marker(lines[i]) is .Some(idx) {
+                found_markers.push(idx)
+            }
+        }
+        assert found_markers.len() == 2
+        assert found_markers[0] == 0
+        assert found_markers[1] == 1
+    }
+}
+
+test "bounded image fetch/decode: 4x4 PNG, alpha flatten, 400x200 resize, and invalid bytes" {
+    // 1. Tiny 4x4 RGBA PNG (pixel 0 opaque, pixel 1 fully transparent -> flattened to 0x1A1F2B)
+    let small_pixels: Vec<u8> = Vec.with_capacity(4 * 4 * 4)
+    for idx in 0..16 {
+        if idx == 1 {
+            small_pixels.push(0)
+            small_pixels.push(0)
+            small_pixels.push(0)
+            small_pixels.push(0)
+        } else {
+            small_pixels.push(200)
+            small_pixels.push(100)
+            small_pixels.push(50)
+            small_pixels.push(255)
+        }
+    }
+    let small_png = image.png_encode(image.Image { w: 4, h: 4, pixels: small_pixels })?
+
+    provide { http.Client.Stub(.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Content-Type", "image/png")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get),
+            matcher: .Exact { path: "/img/tiny.png" },
+            reply: .Ok { status: 200, headers, body: small_png },
+        })
+        let decoded = fetch_article_image("https://cdn.example/img/tiny.png", "  Tiny\tIcon  ")?
+        assert decoded.url == "https://cdn.example/img/tiny.png"
+        assert decoded.alt == "Tiny Icon"
+        assert decoded.width == 4
+        assert decoded.height == 4
+        assert decoded.pixels.len() == 4 * 4 * 4
+        assert decoded.pixels[0] == 200
+        assert decoded.pixels[1] == 100
+        assert decoded.pixels[2] == 50
+        assert decoded.pixels[3] == 255
+        // Transparent pixel flattened onto dark charcoal 0x1A1F2B
+        assert decoded.pixels[4] == 0x1A
+        assert decoded.pixels[5] == 0x1F
+        assert decoded.pixels[6] == 0x2B
+        assert decoded.pixels[7] == 255
+    }
+
+    // 2. Oversized 400x200 PNG downscales preserving aspect ratio to 240x120
+    let big_pixels: Vec<u8> = Vec.with_capacity(400 * 200 * 4)
+    for _ in 0..(400 * 200) {
+        big_pixels.push(64)
+        big_pixels.push(128)
+        big_pixels.push(192)
+        big_pixels.push(255)
+    }
+    let big_png = image.png_encode(image.Image { w: 400, h: 200, pixels: big_pixels })?
+    let resized = decode_bounded_image(big_png.view_of(), "https://cdn.example/big.png", "Big")?
+    assert resized.width == 240
+    assert resized.height == 120
+    assert resized.pixels.len() == 240 * 120 * 4
+
+    // 3. Invalid image bytes fail with ApiError.Parse
+    let bad_bytes = std.bytes.of_str("not a valid image file at all")
+    let bad_res = try decode_bounded_image(bad_bytes.view_of(), "https://cdn.example/bad.png", "Bad")
+    assert bad_res is .Err(.Parse { .. })
+
+    // 4. Non-HTTP(S) URL rejected by fetch_article_image
+    provide { http.Client.Stub(.empty()) } {
+        let bad_url = try fetch_article_image("file:///etc/passwd", "Nope")
+        assert bad_url is .Err(.InvalidUrl { .. })
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "minimal PDF served over HTTP is extracted via pure-Blood pkg/pdf" {
+    let pdf_bytes = api_test_build_minimal_pdf(
+        "Hello from Blood PDF extractor with plenty of readable words for article view",
+    )
+
+    provide { http.Client.Stub(.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Content-Type", "application/pdf")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get),
+            matcher: .Exact { path: "/papers/blood.pdf" },
+            reply: .Ok { status: 200, headers, body: pdf_bytes },
+        })
+
+        let art = fetch_article("https://papers.example/papers/blood.pdf", "Blood Paper", "")?
+        assert art.title == "Blood Paper"
+        assert art.images.is_empty()
+        assert art.text.contains("Hello from Blood PDF extractor with plenty of readable words for article view")
+        assert art.word_count >= 12
+        assert art.read_mins >= 1
+    }
+}

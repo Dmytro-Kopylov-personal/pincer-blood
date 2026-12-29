@@ -8,7 +8,13 @@ priv const API_RSS_MAX_FEEDS: u64 = 20
 priv const API_RSS_MAX_ITEMS: u64 = 30
 priv const API_RSS_CONCURRENCY: u64 = 6
 priv const API_ARTICLE_MAX_BYTES: u64 = 8 * 1024 * 1024
+priv const API_IMAGE_MAX_BYTES: u64 = 5 * 1024 * 1024
+priv const API_IMAGE_MAX_PIXELS: u64 = 9_437_184
+priv const API_IMAGE_MAX_WIDTH: u32 = 240
+priv const API_IMAGE_MAX_HEIGHT: u32 = 160
+priv const API_IMAGE_BG_RGB: u32 = 0x1A1F2B
 priv const API_PDF_TEXT_LIMIT: u64 = 2 * 1024 * 1024
+priv const API_PDFTOTEXT_TIMEOUT_NS: u64 = 10_000_000_000
 priv const API_MIN_READABLE_CHARS: u64 = 40
 priv const API_MIN_REGION_CHARS: u64 = 200
 
@@ -25,16 +31,33 @@ priv fn api_default_timeout() -> http.ClientTimeout {
     }
 }
 
-priv fn api_build_get_request(url: str, max_bytes: u64) -> http.ClientRequest {
+priv fn api_image_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 8_000,
+        headers_ms: 12_000,
+        total_ms: 12_000,
+        idle_ms: 10_000,
+    }
+}
+
+priv fn api_build_get_request_with_timeout(
+    url: str,
+    max_bytes: u64,
+    timeout: http.ClientTimeout,
+) -> http.ClientRequest {
     let base = http.ClientRequest.get(url)
-        .with_timeout(api_default_timeout())
+        .with_timeout(timeout)
         .with_max_response_bytes(max_bytes)
     match try base.with_header("User-Agent", "pincer/0.2") {
         .Ok(r) => r
         .Err(_) => http.ClientRequest.get(url)
-            .with_timeout(api_default_timeout())
+            .with_timeout(timeout)
             .with_max_response_bytes(max_bytes)
     }
+}
+
+priv fn api_build_get_request(url: str, max_bytes: u64) -> http.ClientRequest {
+    api_build_get_request_with_timeout(url, max_bytes, api_default_timeout())
 }
 
 priv fn api_map_client_error(err: http.ClientError) -> ApiError {
@@ -78,6 +101,10 @@ priv fn api_ascii_lower(s: str) -> str {
 
 priv fn api_is_ascii_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn api_is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
 priv fn api_bytes_eq_ci(slice: [u8], pat: str) -> bool {
@@ -1287,6 +1314,322 @@ priv fn api_extract_html_region(html: str, tag: str) -> Option<str> {
     .None
 }
 
+priv fn api_is_pdf_response(url: str, content_type: str, body_bytes: [u8]) -> bool {
+    api_is_pdf_bytes(body_bytes) || content_type.starts_with("application/pdf") || api_is_pdf_url(url)
+}
+
+priv fn api_neutralize_img_markers(html: str) -> str {
+    html.replace(ARTICLE_IMAGE_MARKER_PREFIX, "[ [PINCER_IMG:")
+}
+
+priv fn api_is_html_skip_tag(name: str) -> bool {
+    name == "script"
+        || name == "style"
+        || name == "noscript"
+        || name == "svg"
+        || name == "nav"
+        || name == "header"
+        || name == "footer"
+}
+
+priv fn api_is_html_raw_skip_tag(name: str) -> bool {
+    name == "script" || name == "style"
+}
+
+priv fn api_parse_html_tag_header(raw: str, start: u64, end: u64) -> (bool, str, bool) {
+    let i = start
+    while i < end && api_is_ascii_ws(raw.byte(i)) {
+        i += 1
+    }
+    let is_close = false
+    if i < end && raw.byte(i) == '/' {
+        is_close = true
+        i += 1
+        while i < end && api_is_ascii_ws(raw.byte(i)) {
+            i += 1
+        }
+    }
+    let name_buf = std.bytes.Bytes.with_capacity(16)
+    while i < end {
+        let b = raw.byte(i)
+        if api_is_ascii_alnum(b) || b == '-' || b == '_' || b == ':' {
+            name_buf.push_byte(api_ascii_lower_byte(b))
+            i += 1
+        } else {
+            break
+        }
+    }
+    let self_closing = false
+    let k = end
+    while k > start && api_is_ascii_ws(raw.byte(k - 1)) {
+        k -= 1
+    }
+    if k > start && raw.byte(k - 1) == '/' {
+        self_closing = true
+    }
+    (is_close, name_buf.into_str_lossy(), self_closing)
+}
+
+priv struct ApiImgTagAttrs {
+    src: str
+    data_src: str
+    alt: str
+    width: str
+    height: str
+}
+
+priv fn api_parse_img_attrs(raw: str, start: u64, end: u64) -> ApiImgTagAttrs {
+    let i = start
+    while i < end && api_is_ascii_ws(raw.byte(i)) {
+        i += 1
+    }
+    while i < end && !api_is_ascii_ws(raw.byte(i)) && raw.byte(i) != '/' {
+        i += 1
+    }
+
+    let src: str = ""
+    let data_src: str = ""
+    let alt: str = ""
+    let width: str = ""
+    let height: str = ""
+
+    while i < end {
+        while i < end && (api_is_ascii_ws(raw.byte(i)) || raw.byte(i) == '/') {
+            i += 1
+        }
+        if i >= end {
+            break
+        }
+        let name_start = i
+        while i < end && !api_is_ascii_ws(raw.byte(i)) && raw.byte(i) != '=' && raw.byte(i) != '/' {
+            i += 1
+        }
+        let name_end = i
+        if name_end == name_start {
+            i += 1
+            continue
+        }
+        let attr_name = api_ascii_lower(raw[name_start..name_end])
+        while i < end && api_is_ascii_ws(raw.byte(i)) {
+            i += 1
+        }
+        if i < end && raw.byte(i) == '=' {
+            i += 1
+            while i < end && api_is_ascii_ws(raw.byte(i)) {
+                i += 1
+            }
+            if i >= end {
+                break
+            }
+            let q = raw.byte(i)
+            let val_start: u64 = i
+            let val_end: u64 = i
+            if q == '"' || q == '\'' {
+                i += 1
+                val_start = i
+                while i < end && raw.byte(i) != q {
+                    i += 1
+                }
+                val_end = i
+                if i < end {
+                    i += 1
+                }
+            } else {
+                val_start = i
+                while i < end && !api_is_ascii_ws(raw.byte(i)) && raw.byte(i) != '>' {
+                    i += 1
+                }
+                val_end = i
+                if val_end == end && val_end > val_start && raw.byte(val_end - 1) == '/' {
+                    val_end -= 1
+                }
+            }
+            let val = decode_html_entities(raw[val_start..val_end]).trim()
+            match attr_name {
+                "src" => if src.is_empty() { src = val }
+                "data-src" => if data_src.is_empty() { data_src = val }
+                "alt" => if alt.is_empty() { alt = val }
+                "width" => if width.is_empty() { width = val }
+                "height" => if height.is_empty() { height = val }
+                _ => {}
+            }
+        }
+    }
+
+    ApiImgTagAttrs {
+        src,
+        data_src,
+        alt,
+        width,
+        height,
+    }
+}
+
+priv fn api_is_tracking_dim(raw: str) -> bool {
+    let low = api_ascii_lower(raw.trim())
+    let num: str = if low.ends_with("px") {
+        low[0..low.len() - 2].trim()
+    } else {
+        low
+    }
+    num == "0" || num == "1"
+}
+
+priv fn api_has_skipped_image_ext(url: str) -> bool {
+    let end = url.len()
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let path_low = api_ascii_lower(url[0..end])
+    path_low.ends_with(".svg") || path_low.ends_with(".ico")
+}
+
+priv fn api_resolve_article_image(attrs: ApiImgTagAttrs, base_url: str) -> Option<ArticleImage> {
+    if api_is_tracking_dim(attrs.width) || api_is_tracking_dim(attrs.height) {
+        return .None
+    }
+    let raw_src: str = if !attrs.src.is_empty() && !api_ascii_lower(attrs.src).starts_with("data:") {
+        attrs.src
+    } else if !attrs.data_src.is_empty() {
+        attrs.data_src
+    } else {
+        return .None
+    }
+    if api_ascii_lower(raw_src).starts_with("data:") {
+        return .None
+    }
+    let resolved = match try std.url.resolve(base_url, raw_src) {
+        .Ok(u) => sanitize_single_line(u.href())
+        .Err(_) => return .None
+    }
+    if !resolved.starts_with("https://") && !resolved.starts_with("http://") {
+        return .None
+    }
+    if api_has_skipped_image_ext(resolved) {
+        return .None
+    }
+    .Some(ArticleImage {
+        url: resolved,
+        alt: sanitize_single_line(attrs.alt),
+    })
+}
+
+priv fn api_extract_html_body(html: str, base_url: str) -> (str, Vec<ArticleImage>) {
+    let safe_html = api_neutralize_img_markers(html)
+    let out = std.bytes.Bytes.with_capacity(safe_html.len() + 64)
+    let images: Vec<ArticleImage> = []
+    let seen_urls: Set<str> = Set.new()
+
+    let n = safe_html.len()
+    let i: u64 = 0
+    let skip_tag: str = ""
+    let skip_depth: u64 = 0
+
+    while i < n {
+        if skip_depth > 0 && api_is_html_raw_skip_tag(skip_tag) {
+            if safe_html.byte(i) == '<'
+                && i + 2 < n
+                && safe_html.byte(i + 1) == '/'
+                && api_str_starts_with_ci(safe_html, i + 2, skip_tag)
+            {
+                let after = i + 2 + skip_tag.len()
+                if after < n && (safe_html.byte(after) == '>' || api_is_ascii_ws(safe_html.byte(after))) {
+                    let close_end = api_find_html_tag_close(safe_html, after) ?? n
+                    let next_i = if close_end < n { close_end + 1 } else { n }
+                    out.push_str_range(safe_html, i, next_i - i)
+                    skip_depth = 0
+                    skip_tag = ""
+                    i = next_i
+                    continue
+                }
+            }
+            out.push_byte(safe_html.byte(i))
+            i += 1
+            continue
+        }
+
+        if safe_html.byte(i) == '<' && api_str_starts_with_ci(safe_html, i, "<!--") {
+            let end_pos = std.text.find_sub_in(safe_html, i + 4, n, "-->")
+            let next_i = match end_pos {
+                .Some(pos) => pos + 3
+                .None => n
+            }
+            out.push_str_range(safe_html, i, next_i - i)
+            i = next_i
+            continue
+        }
+
+        if safe_html.byte(i) == '<' {
+            let .Some(tag_end) = api_find_html_tag_close(safe_html, i + 1) else {
+                out.push_str_range(safe_html, i, n - i)
+                break
+            }
+            let next_i = tag_end + 1
+            let (is_close, tag_name, self_closing) = api_parse_html_tag_header(safe_html, i + 1, tag_end)
+
+            if skip_depth > 0 {
+                if tag_name == skip_tag {
+                    if is_close {
+                        skip_depth -= 1
+                        if skip_depth == 0 {
+                            skip_tag = ""
+                        }
+                    } else if !self_closing {
+                        skip_depth += 1
+                    }
+                }
+                out.push_str_range(safe_html, i, next_i - i)
+                i = next_i
+                continue
+            }
+
+            if !is_close && !self_closing && api_is_html_skip_tag(tag_name) {
+                skip_tag = tag_name
+                skip_depth = 1
+                out.push_str_range(safe_html, i, next_i - i)
+                i = next_i
+                continue
+            }
+
+            if !is_close && tag_name == "img" {
+                if images.len() < MAX_ARTICLE_IMAGES {
+                    let attrs = api_parse_img_attrs(safe_html, i + 1, tag_end)
+                    if api_resolve_article_image(attrs, base_url) is .Some(img) {
+                        if !seen_urls.contains(img.url) {
+                            let idx = images.len()
+                            let _ = seen_urls.insert(img.url.clone())
+                            images.push(img)
+                            out.push_str("\n<p>")
+                            out.push_str(ARTICLE_IMAGE_MARKER_PREFIX)
+                            out.push_u64(idx)
+                            out.push_str("]]</p>\n")
+                        }
+                    }
+                }
+                i = next_i
+                continue
+            }
+
+            out.push_str_range(safe_html, i, next_i - i)
+            i = next_i
+            continue
+        }
+
+        let text_start = i
+        while i < n && safe_html.byte(i) != '<' {
+            i += 1
+        }
+        out.push_str_range(safe_html, text_start, i - text_start)
+    }
+
+    let plain = html_to_plain_text(out.into_str_lossy())
+    (plain, images)
+}
+
 priv fn api_extract_pdf_text(data: [u8]) -> str fails { ApiError } {
     let doc = pdf.parse_doc(data) catch {
         e => fail ApiError.Unreadable { detail: "Failed to parse PDF: ${pdf.format_pdf_error(e)}" }
@@ -1308,12 +1651,51 @@ priv fn api_extract_pdf_text(data: [u8]) -> str fails { ApiError } {
     sanitize_multiline(out.into_str_lossy())
 }
 
-/// Fetches and extracts readable article text from self-text, HTML, plain text, or PDF.
-pub fn fetch_article(url: str, fallback_title: str, self_text: str) -> ArticleText needs { http.Client } fails { ApiError } {
-    let clean_fallback = sanitize_single_line(fallback_title)
-    let clean_url = sanitize_single_line(url)
-    let clean_self = sanitize_multiline(self_text)
+/// Optional external `pdftotext` extractor (`pdftotext - -` over stdin/stdout).
+/// Returns `.None` when `pdftotext` is unavailable, times out, exits nonzero,
+/// or produces fewer than 40 readable characters.
+pub fn extract_pdf_via_pdftotext(pdf_bytes: [u8]) -> Option<str> needs { std.sys.Process } {
+    if pdf_bytes.len == 0 {
+        return .None
+    }
+    let cmd = std.sys.command("pdftotext")
+    cmd.args = ["-", "-"]
+    cmd.timeout_ns = API_PDFTOTEXT_TIMEOUT_NS
 
+    let child_res = try std.sys.spawn_stdin(cmd)
+    let .Ok(child) = child_res else { return .None }
+
+    let write_res = try child.write_all(pdf_bytes)
+    if write_res.is_err() {
+        std.sys.PipeChild.abort(move child)
+        return .None
+    }
+
+    let close_res = try std.sys.PipeChild.close(move child)
+    let .Ok(output) = close_res else { return .None }
+    if output.timed_out {
+        return .None
+    }
+    let .Code { code } = output.status else { return .None }
+    if code != 0 {
+        return .None
+    }
+
+    let raw_out = output.stdout
+    let capped: str = if raw_out.len() > API_PDF_TEXT_LIMIT {
+        let cut = raw_out.floor_char_boundary(API_PDF_TEXT_LIMIT)
+        raw_out[0..cut].clone()
+    } else {
+        raw_out
+    }
+    let clean = sanitize_multiline(capped)
+    if clean.len() < API_MIN_READABLE_CHARS {
+        return .None
+    }
+    .Some(clean)
+}
+
+priv fn api_article_from_self_text(clean_url: str, clean_fallback: str, clean_self: str) -> Option<ArticleText> {
     if !clean_self.is_empty()
         && (clean_url.is_empty()
             || clean_url.contains("news.ycombinator.com/item")
@@ -1322,26 +1704,55 @@ pub fn fetch_article(url: str, fallback_title: str, self_text: str) -> ArticleTe
         let links = extract_web_urls(clean_self)
         let word_count = count_words(clean_self)
         let read_mins = estimate_read_mins(word_count)
-        return ArticleText {
-            title: clean_fallback,
-            url: clean_url,
-            text: clean_self,
+        return .Some(ArticleText {
+            title: clean_fallback.clone(),
+            url: clean_url.clone(),
+            text: clean_self.clone(),
+            images: [],
             links,
             word_count,
             read_mins,
+        })
+    }
+    .None
+}
+
+priv fn api_finish_article(
+    move title: str,
+    move clean_url: str,
+    move text: str,
+    move images: Vec<ArticleImage>,
+) -> ArticleText fails { ApiError } {
+    if text.len() < API_MIN_READABLE_CHARS {
+        fail ApiError.Unreadable {
+            detail: "Page returned too little readable text (possibly JS-only or paywalled). Press 'o' to open in browser.",
         }
     }
+    let links = extract_web_urls(text)
+    let word_count = count_words(text)
+    let read_mins = estimate_read_mins(word_count)
+    ArticleText {
+        title,
+        url: clean_url,
+        text,
+        images,
+        links,
+        word_count,
+        read_mins,
+    }
+}
 
-    let resp = api_http_get(clean_url, API_ARTICLE_MAX_BYTES)?
-    let content_type = api_ascii_lower(resp.header("content-type") ?? "")
-    let body_bytes = resp.bytes()
-
+priv fn api_extract_non_pdf_article(
+    clean_url: str,
+    clean_fallback: str,
+    content_type: str,
+    body_bytes: [u8],
+) -> ArticleText fails { ApiError } {
     let title = clean_fallback.clone()
     let text: str = ""
+    let images: Vec<ArticleImage> = []
 
-    if api_is_pdf_bytes(body_bytes) || content_type.starts_with("application/pdf") || api_is_pdf_url(clean_url) {
-        text = api_extract_pdf_text(body_bytes)?
-    } else if content_type.starts_with("text/plain")
+    if content_type.starts_with("text/plain")
         || content_type.starts_with("text/markdown")
         || content_type.starts_with("text/x-markdown")
     {
@@ -1356,43 +1767,155 @@ pub fn fetch_article(url: str, fallback_title: str, self_text: str) -> ArticleTe
         let extracted: str = ""
         if api_extract_html_region(raw_html, "article") is .Some(article_html) {
             if article_html.len() > API_MIN_REGION_CHARS {
-                let candidate = html_to_plain_text(article_html)
-                if candidate.len() >= API_MIN_READABLE_CHARS {
-                    extracted = candidate
+                let (candidate_text, candidate_images) = api_extract_html_body(article_html, clean_url)
+                if candidate_text.len() >= API_MIN_READABLE_CHARS {
+                    extracted = candidate_text
+                    images = candidate_images
                 }
             }
         }
         if extracted.is_empty() {
             if api_extract_html_region(raw_html, "main") is .Some(main_html) {
                 if main_html.len() > API_MIN_REGION_CHARS {
-                    let candidate = html_to_plain_text(main_html)
-                    if candidate.len() >= API_MIN_READABLE_CHARS {
-                        extracted = candidate
+                    let (candidate_text, candidate_images) = api_extract_html_body(main_html, clean_url)
+                    if candidate_text.len() >= API_MIN_READABLE_CHARS {
+                        extracted = candidate_text
+                        images = candidate_images
                     }
                 }
             }
         }
         if extracted.is_empty() {
-            extracted = html_to_plain_text(raw_html)
+            let (full_text, full_images) = api_extract_html_body(raw_html, clean_url)
+            extracted = full_text
+            images = full_images
         }
         text = extracted
     }
 
-    if text.len() < API_MIN_READABLE_CHARS {
-        fail ApiError.Unreadable {
-            detail: "Page returned too little readable text (possibly JS-only or paywalled). Press 'o' to open in browser.",
-        }
+    api_finish_article(move title, clean_url.clone(), move text, move images)?
+}
+
+/// Fetches and extracts readable article text from self-text, HTML, plain text, or PDF.
+priv fn fetch_article(url: str, fallback_title: str, self_text: str) -> ArticleText needs { http.Client } fails { ApiError } {
+    let clean_fallback = sanitize_single_line(fallback_title)
+    let clean_url = sanitize_single_line(url)
+    let clean_self = sanitize_multiline(self_text)
+
+    if api_article_from_self_text(clean_url, clean_fallback, clean_self) is .Some(art) {
+        return art
     }
 
-    let links = extract_web_urls(text)
-    let word_count = count_words(text)
-    let read_mins = estimate_read_mins(word_count)
-    ArticleText {
-        title,
-        url: clean_url,
-        text,
-        links,
-        word_count,
-        read_mins,
+    let resp = api_http_get(clean_url, API_ARTICLE_MAX_BYTES)?
+    let content_type = api_ascii_lower(resp.header("content-type") ?? "")
+    let body_bytes = resp.bytes()
+
+    if api_is_pdf_response(clean_url, content_type, body_bytes) {
+        let pdf_text = api_extract_pdf_text(body_bytes)?
+        return api_finish_article(move clean_fallback, move clean_url, move pdf_text, [])?
     }
+
+    api_extract_non_pdf_article(clean_url, clean_fallback, content_type, body_bytes)?
+}
+
+/// Fetches and extracts readable article text, preferring external `pdftotext`
+/// for PDFs (for CMap/Unicode fidelity) with automatic fallback to built-in `pkg/pdf`.
+pub fn fetch_article_with_pdf_fallback(
+    url: str,
+    fallback_title: str,
+    self_text: str,
+) -> ArticleText needs { http.Client, std.sys.Process } fails { ApiError } {
+    let clean_fallback = sanitize_single_line(fallback_title)
+    let clean_url = sanitize_single_line(url)
+    let clean_self = sanitize_multiline(self_text)
+
+    if api_article_from_self_text(clean_url, clean_fallback, clean_self) is .Some(art) {
+        return art
+    }
+
+    let resp = api_http_get(clean_url, API_ARTICLE_MAX_BYTES)?
+    let content_type = api_ascii_lower(resp.header("content-type") ?? "")
+    let body_bytes = resp.bytes()
+
+    if api_is_pdf_response(clean_url, content_type, body_bytes) {
+        let pdf_text = match extract_pdf_via_pdftotext(body_bytes) {
+            .Some(t) => t
+            .None => api_extract_pdf_text(body_bytes)?
+        }
+        return api_finish_article(move clean_fallback, move clean_url, move pdf_text, [])?
+    }
+
+    api_extract_non_pdf_article(clean_url, clean_fallback, content_type, body_bytes)?
+}
+
+// ============================================================================
+// 11. Bounded article image decode & fetch
+// ============================================================================
+
+priv fn api_map_image_error(err: image.Error) -> ApiError {
+    match err {
+        .Malformed => ApiError.Parse { detail: "Malformed image data" }
+        .Unsupported => ApiError.Parse { detail: "Unsupported image format" }
+        .PixelLimit { w, h } => ApiError.Parse { detail: "Image dimensions ${w}x${h} exceed pixel limit" }
+    }
+}
+
+priv fn api_fit_image_dims(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let mw64 = max_w.to_u64()
+    let mh64 = max_h.to_u64()
+    if w64 * mh64 >= h64 * mw64 {
+        let out_h = (h64 * mw64 + w64 / 2) / w64
+        let clamped_h = std.num.clamp(out_h, 1, mh64)
+        (max_w, clamped_h.to_u32())
+    } else {
+        let out_w = (w64 * mh64 + h64 / 2) / h64
+        let clamped_w = std.num.clamp(out_w, 1, mw64)
+        (clamped_w.to_u32(), max_h)
+    }
+}
+
+/// Decodes raw image bytes under strict pixel bounds, flattens alpha onto a
+/// neutral dark charcoal backdrop, and resizes preserving aspect ratio if > 240x160.
+pub fn decode_bounded_image(bytes: [u8], url: str, alt: str) -> DecodedImage fails { ApiError } {
+    let caps = image.Caps { max_pixels: API_IMAGE_MAX_PIXELS }
+    let decoded = image.decode(bytes, caps) catch { e => fail api_map_image_error(e) }
+    if decoded.w == 0 || decoded.h == 0 {
+        fail ApiError.Parse { detail: "Decoded image has zero dimensions" }
+    }
+    let flat = image.flatten_rgba(decoded, API_IMAGE_BG_RGB) catch {
+        e => fail api_map_image_error(e)
+    }
+    let final_img = if flat.w > API_IMAGE_MAX_WIDTH || flat.h > API_IMAGE_MAX_HEIGHT {
+        let (out_w, out_h) = api_fit_image_dims(flat.w, flat.h, API_IMAGE_MAX_WIDTH, API_IMAGE_MAX_HEIGHT)
+        image.resize(flat, out_w, out_h) catch { e => fail api_map_image_error(e) }
+    } else {
+        flat
+    }
+    DecodedImage {
+        url: url.clone(),
+        alt: sanitize_single_line(alt),
+        width: final_img.w,
+        height: final_img.h,
+        pixels: final_img.pixels,
+    }
+}
+
+/// Fetches an HTTP(S) article image (max 5 MiB, 12s timeout) and decodes it
+/// into a bounded RGBA8 image.
+pub fn fetch_article_image(url: str, alt: str) -> DecodedImage needs { http.Client } fails { ApiError } {
+    let clean_url = sanitize_single_line(url)
+    if clean_url.is_empty() || (!clean_url.starts_with("https://") && !clean_url.starts_with("http://")) {
+        fail ApiError.InvalidUrl { detail: "Image URL must start with http:// or https://" }
+    }
+    let req = api_build_get_request_with_timeout(clean_url, API_IMAGE_MAX_BYTES, api_image_timeout())
+    let resp = http.Client.execute(req) catch { e => fail api_map_client_error(e) }
+    if !resp.is_ok() {
+        fail ApiError.Http {
+            status: resp.status,
+            detail: "HTTP ${resp.status} for $clean_url",
+        }
+    }
+    decode_bounded_image(resp.body.view_of(), clean_url, alt)?
 }
