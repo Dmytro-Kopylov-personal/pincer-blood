@@ -1,0 +1,479 @@
+namespace pincer
+
+test "lobsters story list parsing handles null fields, tags, score, comments_url" {
+    let body = r#"[
+        {
+            "short_id": "abc123",
+            "title": "Blood &amp; Systems Programming",
+            "url": "https://example.com/blood",
+            "score": 42,
+            "comment_count": 17,
+            "tags": ["compilers", "systems"],
+            "submitter_user": "alice",
+            "comments_url": "https://lobste.rs/s/abc123/blood",
+            "description_plain": null
+        },
+        {
+            "short_id": "bad/id!",
+            "title": "Should be filtered out",
+            "url": "https://evil.example/x",
+            "score": 99,
+            "comment_count": 1,
+            "tags": ["bad"],
+            "submitter_user": "mallory",
+            "comments_url": null,
+            "description_plain": ""
+        },
+        {
+            "short_id": "def_45",
+            "title": "Ask Lobsters: Favorite TUI?",
+            "url": null,
+            "score": 11,
+            "comment_count": 5,
+            "tags": ["ask"],
+            "submitter_user": {"username": "bob"},
+            "comments_url": null,
+            "description_plain": "What TUI apps do you use daily?\n"
+        }
+    ]"#
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/hottest.json", 200, body)
+        let stories = fetch_lobsters_stories(.Hottest, 1)?
+        assert stories.len() == 2
+
+        assert stories[0].short_id == "abc123"
+        assert stories[0].title == "Blood & Systems Programming"
+        assert stories[0].url == "https://example.com/blood"
+        assert stories[0].score == 42
+        assert stories[0].comment_count == 17
+        assert stories[0].tags.len() == 2
+        assert stories[0].tags[0] == "compilers"
+        assert stories[0].tags[1] == "systems"
+        assert stories[0].submitter_user == "alice"
+        assert stories[0].comments_url == "https://lobste.rs/s/abc123/blood"
+        assert stories[0].description_plain == ""
+        assert stories[0].feed == .Hottest
+
+        assert stories[1].short_id == "def_45"
+        assert stories[1].url == ""
+        assert stories[1].submitter_user == "bob"
+        assert stories[1].comments_url == "https://lobste.rs/s/def_45"
+        assert stories[1].description_plain == "What TUI apps do you use daily?"
+    }
+}
+
+test "lobsters pagination and newest URLs" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/page/2.json", 200, r#"[{"short_id":"p2","title":"Page Two","url":"https://example.com/2","score":5,"comment_count":1,"tags":["rust"],"submitter_user":"u","comments_url":"https://lobste.rs/s/p2"}]"#)
+        http.ClientStubCtrl.on_get("/newest.json", 200, r#"[{"short_id":"n1","title":"New One","url":"https://example.com/n1","score":1,"comment_count":0,"tags":[],"submitter_user":"u","comments_url":"https://lobste.rs/s/n1"}]"#)
+        http.ClientStubCtrl.on_get("/newest/page/3.json", 200, r#"[{"short_id":"n3","title":"New Three","url":"https://example.com/n3","score":2,"comment_count":0,"tags":[],"submitter_user":"u","comments_url":"https://lobste.rs/s/n3"}]"#)
+
+        let p2 = fetch_stories(.Hottest, 2, [])?
+        assert p2.len() == 1 && p2[0].short_id == "p2" && p2[0].feed == .Hottest
+
+        let n1 = fetch_stories(.Newest, 1, [])?
+        assert n1.len() == 1 && n1[0].short_id == "n1" && n1[0].feed == .Newest
+
+        let n3 = fetch_stories(.Newest, 3, [])?
+        assert n3.len() == 1 && n3[0].short_id == "n3" && n3[0].feed == .Newest
+    }
+}
+
+test "lobsters story detail and threaded comments parsing" {
+    let detail_json = r#"{
+        "title": "Lobsters Thread Title",
+        "url": "https://example.com/thread",
+        "comments": [
+            {
+                "short_id": "c1",
+                "comment_plain": "First comment line 1\nline 2",
+                "score": 8,
+                "depth": 0,
+                "commenting_user": "alice",
+                "is_deleted": false
+            },
+            {
+                "short_id": "c2",
+                "comment_plain": "Nested reply",
+                "score": 3,
+                "depth": 1,
+                "commenting_user": {"username": "bob"},
+                "is_deleted": false
+            },
+            {
+                "short_id": "c3",
+                "comment_plain": "",
+                "score": 0,
+                "depth": 0,
+                "commenting_user": "ghost",
+                "is_deleted": true
+            }
+        ]
+    }"#
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/s/abc123.json", 200, detail_json)
+        let detail = fetch_story_detail(.Hottest, "abc123", 100)?
+        assert detail.title == "Lobsters Thread Title"
+        assert detail.url == "https://example.com/thread"
+        assert detail.comments.len() == 3
+        assert detail.comments[0].short_id == "c1"
+        assert detail.comments[0].depth == 0
+        assert detail.comments[0].score == 8
+        assert detail.comments[0].commenting_user == "alice"
+        assert detail.comments[0].comment_plain == "First comment line 1\nline 2"
+        assert detail.comments[1].depth == 1
+        assert detail.comments[1].commenting_user == "bob"
+        assert detail.comments[2].is_deleted
+    }
+}
+
+test "hn story list fetching and parallel execute_all item parsing" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v0/topstories.json", 200, "[101, 102, 103]")
+        http.ClientStubCtrl.on_get("/v0/item/101.json", 200, r#"{"id":101,"type":"story","title":"Show HN: Pincer","url":"https://pincer.dev","score":120,"descendants":34,"by":"pg"}"#)
+        http.ClientStubCtrl.on_get("/v0/item/102.json", 200, r#"{"id":102,"type":"job","title":"Hiring engineers","score":1}"#)
+        http.ClientStubCtrl.on_get("/v0/item/103.json", 200, r#"{"id":103,"type":"story","title":"Ask HN: Best compiler?","score":55,"descendants":12,"by":"dang","text":"<p>Curious about <b>Blood</b> &amp; others.</p>"}"#)
+
+        let stories = fetch_hn_stories(.HnTop, 1)?
+        assert stories.len() == 2
+
+        assert stories[0].short_id == "101"
+        assert stories[0].title == "Show HN: Pincer"
+        assert stories[0].url == "https://pincer.dev"
+        assert stories[0].comments_url == "https://news.ycombinator.com/item?id=101"
+        assert stories[0].score == 120
+        assert stories[0].comment_count == 34
+        assert stories[0].submitter_user == "pg"
+        assert stories[0].tags.len() == 1 && stories[0].tags[0] == "hn"
+        assert stories[0].feed == .HnTop
+
+        // Self-post without url falls back to comments_url and converts HTML text.
+        assert stories[1].short_id == "103"
+        assert stories[1].url == "https://news.ycombinator.com/item?id=103"
+        assert stories[1].description_plain == "Curious about Blood & others."
+    }
+}
+
+test "hn story detail nested comment tree preserves DFS pre-order" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v0/item/500.json", 200, r#"{"id":500,"type":"story","title":"HN Root Story","url":"https://example.com/hn","kids":[1, 2, 5]}"#)
+        // Root 1 -> Child 3 -> Grandchild 4
+        http.ClientStubCtrl.on_get("/v0/item/1.json", 200, r#"{"id":1,"type":"comment","by":"alice","text":"<p>Parent 1</p>","kids":[3]}"#)
+        http.ClientStubCtrl.on_get("/v0/item/3.json", 200, r#"{"id":3,"type":"comment","by":"bob","text":"Child 3 &amp; reply","kids":[4]}"#)
+        http.ClientStubCtrl.on_get("/v0/item/4.json", 200, r#"{"id":4,"type":"comment","by":"carol","text":"Grandchild 4"}"#)
+        // Root 2 (next root after 1's entire subtree)
+        http.ClientStubCtrl.on_get("/v0/item/2.json", 200, r#"{"id":2,"type":"comment","by":"dave","text":"Root 2"}"#)
+        // Root 5 is deleted with no children -> skipped
+        http.ClientStubCtrl.on_get("/v0/item/5.json", 200, r#"{"id":5,"type":"comment","deleted":true}"#)
+
+        let detail = fetch_story_detail(.HnTop, "500", 50)?
+        assert detail.title == "HN Root Story"
+        assert detail.url == "https://example.com/hn"
+        assert detail.comments.len() == 4
+
+        assert detail.comments[0].short_id == "1"
+        assert detail.comments[0].depth == 0
+        assert detail.comments[0].comment_plain == "Parent 1"
+
+        assert detail.comments[1].short_id == "3"
+        assert detail.comments[1].depth == 1
+        assert detail.comments[1].comment_plain == "Child 3 & reply"
+
+        assert detail.comments[2].short_id == "4"
+        assert detail.comments[2].depth == 2
+        assert detail.comments[2].comment_plain == "Grandchild 4"
+
+        assert detail.comments[3].short_id == "2"
+        assert detail.comments[3].depth == 0
+        assert detail.comments[3].comment_plain == "Root 2"
+    }
+}
+
+test "unified all feed interleaves Lobsters and HN and fails soft on HTTP 500" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/hottest.json", 200, r#"[
+            {"short_id":"l1","title":"Lobsters 1","url":"https://l.test/1","score":10,"comment_count":2,"tags":["c"],"submitter_user":"a","comments_url":"https://lobste.rs/s/l1"},
+            {"short_id":"l2","title":"Lobsters 2","url":"https://l.test/2","score":8,"comment_count":1,"tags":["c"],"submitter_user":"b","comments_url":"https://lobste.rs/s/l2"}
+        ]"#)
+        http.ClientStubCtrl.on_get("/v0/topstories.json", 200, "[201]")
+        http.ClientStubCtrl.on_get("/v0/item/201.json", 200, r#"{"id":201,"type":"story","title":"HN 1","url":"https://hn.test/1","score":20,"descendants":3,"by":"x"}"#)
+
+        let all = fetch_all_stories(1)?
+        assert all.len() == 3
+        assert all[0].short_id == "l1"
+        assert all[1].short_id == "201"
+        assert all[2].short_id == "l2"
+    }
+
+    // Fail-soft when Lobsters returns HTTP 500 and HN succeeds
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/hottest.json", 500, "Internal Server Error")
+        http.ClientStubCtrl.on_get("/v0/topstories.json", 200, "[301]")
+        http.ClientStubCtrl.on_get("/v0/item/301.json", 200, r#"{"id":301,"type":"story","title":"Surviving HN","url":"https://hn.test/301","score":15,"descendants":1,"by":"y"}"#)
+
+        let survived = fetch_all_stories(1)?
+        assert survived.len() == 1
+        assert survived[0].short_id == "301"
+        assert survived[0].title == "Surviving HN"
+    }
+
+    // Both fail -> returns ApiError
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/hottest.json", 500, "down")
+        http.ClientStubCtrl.on_get("/v0/topstories.json", 503, "down")
+        let both = try fetch_all_stories(1)
+        assert both.is_err()
+    }
+}
+
+test "algolia HN search parses hits and form-encodes query" {
+    let algolia_json = r#"{
+        "hits": [
+            {
+                "objectID": "404040",
+                "title": "Blood Lang &amp; Effects",
+                "url": "https://blood.example/effects",
+                "points": 210,
+                "num_comments": 88,
+                "author": "ada",
+                "story_text": null
+            },
+            {
+                "objectID": "404041",
+                "title": "Ask HN: Zero-cost effects",
+                "url": null,
+                "points": 45,
+                "num_comments": 19,
+                "author": "grace",
+                "story_text": "<p>How do handlers compile?</p>"
+            }
+        ]
+    }"#
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/api/v1/search?tags=story&hitsPerPage=25&query=blood+lang+%26+tui" },
+            200,
+            algolia_json,
+        )
+        let hits = search_hn_algolia("  blood lang & tui  ")?
+        assert hits.len() == 2
+        assert hits[0].short_id == "404040"
+        assert hits[0].title == "Blood Lang & Effects"
+        assert hits[0].url == "https://blood.example/effects"
+        assert hits[0].score == 210
+        assert hits[0].comment_count == 88
+        assert hits[0].submitter_user == "ada"
+        assert hits[0].feed == .HnTop
+
+        assert hits[1].short_id == "404041"
+        assert hits[1].url == "https://news.ycombinator.com/item?id=404041"
+        assert hits[1].description_plain == "How do handlers compile?"
+
+        // Empty/whitespace query returns empty without hitting HTTP.
+        let empty = search_hn_algolia("   ")?
+        assert empty.is_empty()
+    }
+}
+
+test "RSS 2.0 XML parsing with CDATA and relative/absolute links" {
+    let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Example Blog</title>
+    <item>
+      <title><![CDATA[First Post & More]]></title>
+      <link>/posts/first-post</link>
+      <guid>post-1</guid>
+      <description><![CDATA[<p>Hello from <b>RSS</b> &amp; CDATA.</p>]]></description>
+      <author>alice@example.com</author>
+    </item>
+    <item>
+      <title>Second Post &amp; Notes</title>
+      <link>https://other.example/abs</link>
+      <guid>post-2</guid>
+      <description>&lt;p&gt;Escaped HTML body&lt;/p&gt;</description>
+    </item>
+  </channel>
+</rss>"#
+
+    let stories = parse_rss_or_atom_xml(rss_xml, "My Feed", "https://blog.example/feed/rss.xml")
+    assert stories.len() == 2
+
+    assert stories[0].title == "First Post & More"
+    assert stories[0].url == "https://blog.example/posts/first-post"
+    assert stories[0].description_plain == "Hello from RSS & CDATA."
+    assert stories[0].submitter_user == "alice@example.com"
+    assert stories[0].feed == .Rss
+    assert stories[0].tags.len() == 1 && stories[0].tags[0] == "My Feed"
+    assert stories[0].short_id.starts_with("rss_")
+    assert is_valid_short_id(stories[0].short_id)
+
+    assert stories[1].title == "Second Post & Notes"
+    assert stories[1].url == "https://other.example/abs"
+    assert stories[1].description_plain == "Escaped HTML body"
+    assert stories[1].short_id != stories[0].short_id
+
+    // Deterministic short_id across parses
+    let again = parse_rss_or_atom_xml(rss_xml, "My Feed", "https://blog.example/feed/rss.xml")
+    assert again[0].short_id == stories[0].short_id
+}
+
+test "Atom XML parsing with entry, link href, author name, and fetch_rss_stories interleaving" {
+    let atom_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Atom Feed</title>
+  <entry>
+    <title>Atom Release v1</title>
+    <id>urn:uuid:1111</id>
+    <link rel="self" href="/self/1"/>
+    <link rel="alternate" href="/releases/v1"/>
+    <author><name>Linus</name></author>
+    <summary type="html">&lt;p&gt;Release summary here.&lt;/p&gt;</summary>
+  </entry>
+</feed>"#
+
+    let rss_xml = r#"<rss version="2.0"><channel>
+        <item><title>RSS Item A</title><link>https://a.example/1</link><guid>a1</guid></item>
+        <item><title>RSS Item B</title><link>https://a.example/2</link><guid>a2</guid></item>
+    </channel></rss>"#
+
+    let atom_items = parse_rss_or_atom_xml(atom_xml, "AtomLog", "https://atom.example/feed.xml")
+    assert atom_items.len() == 1
+    assert atom_items[0].title == "Atom Release v1"
+    assert atom_items[0].url == "https://atom.example/releases/v1"
+    assert atom_items[0].submitter_user == "Linus"
+    assert atom_items[0].description_plain == "Release summary here."
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/feed1.xml", 200, atom_xml)
+        http.ClientStubCtrl.on_get("/feed2.xml", 200, rss_xml)
+        let feeds: Vec<RssFeedSource> = [
+            RssFeedSource { name: "AtomLog", url: "https://atom.example/feed1.xml" },
+            RssFeedSource { name: "RssLog", url: "https://a.example/feed2.xml" },
+        ]
+        let combined = fetch_rss_stories(feeds)?
+        assert combined.len() == 3
+        assert combined[0].title == "Atom Release v1"
+        assert combined[1].title == "RSS Item A"
+        assert combined[2].title == "RSS Item B"
+
+        let empty = fetch_rss_stories([])?
+        assert empty.is_empty()
+    }
+}
+
+test "article extraction: self-text bypass, HTML article extraction, links, and unreadable short page" {
+    // 1. Self-text bypass (makes zero HTTP requests)
+    provide { http.Client.Stub(.empty()) } {
+        let self_art = fetch_article(
+            "https://news.ycombinator.com/item?id=999",
+            "Ask HN: Testing",
+            "Check out https://blood-lang.org/docs for great examples of pure effect handlers.",
+        )?
+        assert http.ClientStubCtrl.request_count() == 0
+        assert self_art.title == "Ask HN: Testing"
+        assert self_art.links.len() == 1
+        assert self_art.links[0].url == "https://blood-lang.org/docs"
+        assert self_art.word_count >= 10
+        assert self_art.read_mins == 1
+    }
+
+    // 2. HTML <article> extraction with <script>/<nav> stripped, <title> and links extracted
+    let html_page = r#"<!doctype html>
+<html>
+<head>
+  <title>Deep Dive: Effect Systems &amp; Blood</title>
+  <script>var secret = "should never appear";</script>
+</head>
+<body>
+  <nav><a href="https://nav.example/home">Navigation Home Link</a></nav>
+  <aside>Sidebar promotional clutter that should be skipped by article selection.</aside>
+  <article class="post-body">
+    <h1>Algebraic Effects in Practice</h1>
+    <script>console.log("inline script stripped");</script>
+    <p>Pure effect-typed HTTP clients make deterministic testing trivial without mocks or global singletons. Every request flows through an explicit service capability.</p>
+    <p>Read the <a href="https://docs.example.org/effects">Effect Guide</a> and see the <a href="https://github.example.org/pincer">Pincer Repo</a> for working examples.</p>
+  </article>
+  <footer>Copyright footer ignored.</footer>
+</body>
+</html>"#
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/posts/effects", 200, html_page)
+        let art = fetch_article("https://blog.example/posts/effects", "Fallback Title", "")?
+        assert art.title == "Deep Dive: Effect Systems & Blood"
+        assert !art.text.contains("should never appear")
+        assert !art.text.contains("inline script stripped")
+        assert !art.text.contains("Navigation Home Link")
+        assert !art.text.contains("Sidebar promotional clutter")
+        assert art.text.contains("Algebraic Effects in Practice")
+        assert art.text.contains("Pure effect-typed HTTP clients")
+        assert art.links.len() == 2
+        assert art.links[0].url == "https://docs.example.org/effects"
+        assert art.links[1].url == "https://github.example.org/pincer"
+        assert art.word_count > 20
+        assert art.read_mins >= 1
+    }
+
+    // 3. Plain-text response bypasses HTML parsing
+    provide { http.Client.Stub(.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Content-Type", "text/plain; charset=utf-8")?
+        let plain_body = "Plain text article with <angle brackets> preserved and a link https://plain.example/guide for testing."
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Get),
+            matcher: .Exact { path: "/notes.txt" },
+            reply: .Ok { status: 200, headers, body: std.bytes.of_str(plain_body) },
+        })
+        let plain_art = fetch_article("https://docs.example/notes.txt", "Plain Notes", "")?
+        assert plain_art.title == "Plain Notes"
+        assert plain_art.text.contains("<angle brackets>")
+        assert plain_art.links.len() == 1
+        assert plain_art.links[0].url == "https://plain.example/guide"
+    }
+
+    // 4. Unreadable short page returns ApiError.Unreadable
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/js-only", 200, "<html><body><script>boot();</script><p>Enable JS</p></body></html>")
+        let res = try fetch_article("https://spa.example/js-only", "SPA", "")
+        match res {
+            .Err(.Unreadable { detail }) => {
+                assert detail.contains("too little readable text")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "story detail edge cases: deleted parent with reply, invalid id, rss empty" {
+    provide { http.Client.Stub(.empty()) } {
+        // Invalid short_id rejected before network
+        let bad = try fetch_story_detail(.Hottest, "../etc/passwd", 10)
+        assert bad.is_err()
+        assert http.ClientStubCtrl.request_count() == 0
+
+        // RSS / All return empty StoryDetail without HTTP calls
+        let rss_detail = fetch_story_detail(.Rss, "rss_0123456789abcdef", 10)?
+        assert rss_detail.comments.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0
+
+        // HN deleted parent with surviving child is retained with is_deleted = true
+        http.ClientStubCtrl.on_get("/v0/item/600.json", 200, r#"{"id":600,"type":"story","title":"Deleted Parent Thread","kids":[601]}"#)
+        http.ClientStubCtrl.on_get("/v0/item/601.json", 200, r#"{"id":601,"type":"comment","deleted":true,"kids":[602]}"#)
+        http.ClientStubCtrl.on_get("/v0/item/602.json", 200, r#"{"id":602,"type":"comment","by":"survivor","text":"Still here!"}"#)
+
+        let detail = fetch_story_detail(.HnTop, "600", 20)?
+        assert detail.comments.len() == 2
+        assert detail.comments[0].short_id == "601"
+        assert detail.comments[0].is_deleted
+        assert detail.comments[0].depth == 0
+        assert detail.comments[1].short_id == "602"
+        assert !detail.comments[1].is_deleted
+        assert detail.comments[1].depth == 1
+        assert detail.comments[1].comment_plain == "Still here!"
+    }
+}

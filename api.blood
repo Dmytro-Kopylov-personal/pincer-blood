@@ -1,0 +1,1398 @@
+namespace pincer
+
+priv const API_HN_PAGE_SIZE: u64 = 25
+priv const API_HN_CONCURRENCY: u64 = 12
+priv const API_HN_DEFAULT_MAX_COMMENTS: u64 = 250
+priv const API_HN_MAX_DEPTH: u64 = 24
+priv const API_RSS_MAX_FEEDS: u64 = 20
+priv const API_RSS_MAX_ITEMS: u64 = 30
+priv const API_RSS_CONCURRENCY: u64 = 6
+priv const API_ARTICLE_MAX_BYTES: u64 = 8 * 1024 * 1024
+priv const API_PDF_TEXT_LIMIT: u64 = 2 * 1024 * 1024
+priv const API_MIN_READABLE_CHARS: u64 = 40
+priv const API_MIN_REGION_CHARS: u64 = 200
+
+// ============================================================================
+// Private HTTP, ASCII, Hash, JSON, and HTML helpers (all prefixed `api_`)
+// ============================================================================
+
+priv fn api_default_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 8_000,
+        headers_ms: 15_000,
+        total_ms: 15_000,
+        idle_ms: 10_000,
+    }
+}
+
+priv fn api_build_get_request(url: str, max_bytes: u64) -> http.ClientRequest {
+    let base = http.ClientRequest.get(url)
+        .with_timeout(api_default_timeout())
+        .with_max_response_bytes(max_bytes)
+    match try base.with_header("User-Agent", "pincer/0.2") {
+        .Ok(r) => r
+        .Err(_) => http.ClientRequest.get(url)
+            .with_timeout(api_default_timeout())
+            .with_max_response_bytes(max_bytes)
+    }
+}
+
+priv fn api_map_client_error(err: http.ClientError) -> ApiError {
+    match err {
+        .Response { status, .. } => ApiError.Http {
+            status,
+            detail: err.describe(),
+        }
+        .Request { .. } => ApiError.Network {
+            detail: err.describe(),
+        }
+    }
+}
+
+priv fn api_http_get(url: str, max_bytes: u64) -> http.ClientResponse needs { http.Client } fails { ApiError } {
+    if url.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
+        fail ApiError.InvalidUrl { detail: "URL must start with http:// or https://" }
+    }
+    let req = api_build_get_request(url, max_bytes)
+    let resp = http.Client.execute(req) catch { e => fail api_map_client_error(e) }
+    if !resp.is_ok() {
+        fail ApiError.Http {
+            status: resp.status,
+            detail: "HTTP ${resp.status} for $url",
+        }
+    }
+    resp
+}
+
+priv fn api_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn api_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(api_ascii_lower_byte(s.byte(i)))
+    }
+    out.into_str_lossy()
+}
+
+priv fn api_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn api_bytes_eq_ci(slice: [u8], pat: str) -> bool {
+    if slice.len != pat.len() {
+        return false
+    }
+    for i in 0..slice.len {
+        if api_ascii_lower_byte(slice[i]) != api_ascii_lower_byte(pat.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn api_str_starts_with_ci(s: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > s.len() {
+        return false
+    }
+    for i in 0..pat.len() {
+        if api_ascii_lower_byte(s.byte(at + i)) != api_ascii_lower_byte(pat.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn api_fnv1a_64(seed_a: str, seed_b: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let prime: u64 = 0x100000001b3
+    for i in 0..seed_a.len() {
+        h = (h ^ seed_a.byte(i).to_u64()) * prime
+    }
+    h = (h ^ 10u64) * prime
+    for i in 0..seed_b.len() {
+        h = (h ^ seed_b.byte(i).to_u64()) * prime
+    }
+    h
+}
+
+priv fn api_hex_digit(n: u64) -> u8 {
+    let zero: u8 = '0'
+    let lower_a: u8 = 'a'
+    if n < 10 {
+        (zero.to_u64() + n).to_u8()
+    } else {
+        (lower_a.to_u64() + (n - 10)).to_u8()
+    }
+}
+
+priv fn api_format_u64_hex(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    let shift: u64 = 60
+    loop {
+        let nibble = (v >> shift) & 0xF
+        out.push_byte(api_hex_digit(nibble))
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+    out.into_str_lossy()
+}
+
+priv fn api_json_str(c: std.json.Cursor, key: str, fallback: str) -> str {
+    let opt = c.opt_field(key) catch { std.json.Bad { .. } => return fallback.clone() }
+    match opt {
+        .Some(v) => v.as_str() catch { std.json.Bad { .. } => fallback.clone() }
+        .None => fallback.clone()
+    }
+}
+
+priv fn api_json_i64(c: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    let opt = c.opt_field(key) catch { std.json.Bad { .. } => return fallback }
+    match opt {
+        .Some(v) => v.as_i64() catch { std.json.Bad { .. } => fallback }
+        .None => fallback
+    }
+}
+
+priv fn api_json_u64(c: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    let opt = c.opt_field(key) catch { std.json.Bad { .. } => return fallback }
+    match opt {
+        .Some(v) => v.as_u64() catch { std.json.Bad { .. } => fallback }
+        .None => fallback
+    }
+}
+
+priv fn api_json_bool(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    let opt = c.opt_field(key) catch { std.json.Bad { .. } => return fallback }
+    match opt {
+        .Some(v) => v.as_bool() catch { std.json.Bad { .. } => fallback }
+        .None => fallback
+    }
+}
+
+priv fn api_json_lobsters_user(c: std.json.Cursor, key: str) -> str {
+    let opt = c.opt_field(key) catch { std.json.Bad { .. } => return "" }
+    match opt {
+        .None => ""
+        .Some(v) => {
+            let k = v.kind() catch { std.json.Bad { .. } => return "" }
+            match k {
+                .Str => match try v.as_str() {
+                    .Ok(s) => sanitize_single_line(s)
+                    .Err(_) => ""
+                }
+                .Object => sanitize_single_line(api_json_str(v, "username", ""))
+                _ => ""
+            }
+        }
+    }
+}
+
+priv fn api_json_str_array(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let opt = c.opt_field(key) catch { std.json.Bad { .. } => return out }
+    let .Some(arr) = opt else { return out }
+    let k = arr.kind() catch { std.json.Bad { .. } => return out }
+    if !(k is .Array) {
+        return out
+    }
+    loop {
+        let next = arr.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let s = el.as_str() catch { std.json.Bad { .. } => continue }
+        let clean = sanitize_single_line(s)
+        if !clean.is_empty() {
+            out.push(clean)
+        }
+    }
+    out
+}
+
+priv fn api_json_u64_array(c: std.json.Cursor, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let opt = c.opt_field(key) catch { std.json.Bad { .. } => return out }
+    let .Some(arr) = opt else { return out }
+    let k = arr.kind() catch { std.json.Bad { .. } => return out }
+    if !(k is .Array) {
+        return out
+    }
+    loop {
+        let next = arr.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let id = el.as_u64() catch { std.json.Bad { .. } => continue }
+        out.push(id)
+    }
+    out
+}
+
+priv fn api_parse_hn_story_item(bytes: [u8], feed: Feed) -> Option<Story> {
+    let c = std.json.Cursor.new(bytes)
+    let k = c.kind() catch { std.json.Bad { .. } => return .None }
+    if !(k is .Object) {
+        return .None
+    }
+    if api_json_bool(c, "deleted", false) || api_json_bool(c, "dead", false) {
+        return .None
+    }
+    let item_type = api_json_str(c, "type", "")
+    if item_type != "story" {
+        return .None
+    }
+    let id = api_json_u64(c, "id", 0)
+    if id == 0 {
+        return .None
+    }
+    let short_id = "$id"
+    if !is_valid_short_id(short_id) {
+        return .None
+    }
+    let title = sanitize_single_line(decode_html_entities(api_json_str(c, "title", "")))
+    if title.is_empty() {
+        return .None
+    }
+    let comments_url = "https://news.ycombinator.com/item?id=$short_id"
+    let raw_url = sanitize_single_line(api_json_str(c, "url", ""))
+    let url = if raw_url.is_empty() { comments_url.clone() } else { raw_url }
+    let score = api_json_i64(c, "score", 0)
+    let comment_count = api_json_i64(c, "descendants", 0)
+    let submitter_user = sanitize_single_line(api_json_str(c, "by", ""))
+    let raw_text = api_json_str(c, "text", "")
+    let description_plain = if !raw_text.is_empty() { html_to_plain_text(raw_text) } else { "" }
+
+    .Some(Story {
+        short_id,
+        title,
+        url,
+        score,
+        comment_count,
+        tags: ["hn"],
+        submitter_user,
+        comments_url,
+        description_plain,
+        feed,
+    })
+}
+
+// ============================================================================
+// 10. Interleaving helper
+// ============================================================================
+
+/// Interleaves two story lists alternating 1-by-1, appending any remaining tail.
+pub fn interleave_stories(a: Vec<Story>, b: Vec<Story>) -> Vec<Story> {
+    let out: Vec<Story> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0
+    while i < a.len() || i < b.len() {
+        if i < a.len() {
+            out.push(a[i].clone())
+        }
+        if i < b.len() {
+            out.push(b[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+// ============================================================================
+// 1. Top-level dispatcher
+// ============================================================================
+
+/// Fetches stories for the selected feed tab.
+pub fn fetch_stories(feed: Feed, page: u64, rss_feeds: Vec<RssFeedSource>) -> Vec<Story> needs { http.Client } fails { ApiError } {
+    match feed {
+        .All => fetch_all_stories(page)?
+        .Hottest | .Newest => fetch_lobsters_stories(feed, page)?
+        .HnTop | .HnNew | .HnAsk | .HnShow => fetch_hn_stories(feed, page)?
+        .Rss => fetch_rss_stories(rss_feeds)?
+    }
+}
+
+// ============================================================================
+// 2. Lobsters provider
+// ============================================================================
+
+/// Fetches a page of stories from Lobste.rs (`Hottest` or `Newest`).
+pub fn fetch_lobsters_stories(feed: Feed, page: u64) -> Vec<Story> needs { http.Client } fails { ApiError } {
+    let url = match feed {
+        .Newest => if page <= 1 {
+            "https://lobste.rs/newest.json"
+        } else {
+            "https://lobste.rs/newest/page/$page.json"
+        }
+        _ => if page <= 1 {
+            "https://lobste.rs/hottest.json"
+        } else {
+            "https://lobste.rs/page/$page.json"
+        }
+    }
+    let resp = api_http_get(url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES)?
+    let root = std.json.Cursor.new(resp.bytes())
+    let root_kind = root.kind() catch { _ => fail ApiError.Parse { detail: "Invalid Lobsters JSON response" } }
+    if !(root_kind is .Array) {
+        fail ApiError.Parse { detail: "Expected JSON array from Lobsters" }
+    }
+
+    let stories: Vec<Story> = []
+    loop {
+        let next = root.next_elem() catch { _ => fail ApiError.Parse { detail: "Malformed Lobsters story array" } }
+        let .Some(item) = next else { break }
+        let ik = item.kind() catch { std.json.Bad { .. } => continue }
+        if !(ik is .Object) {
+            continue
+        }
+        let short_id = sanitize_single_line(api_json_str(item, "short_id", ""))
+        if !is_valid_short_id(short_id) {
+            continue
+        }
+        let title = sanitize_single_line(decode_html_entities(api_json_str(item, "title", "")))
+        if title.is_empty() {
+            continue
+        }
+        let story_url = sanitize_single_line(api_json_str(item, "url", ""))
+        let score = api_json_i64(item, "score", 0)
+        let comment_count = api_json_i64(item, "comment_count", 0)
+        let tags = api_json_str_array(item, "tags")
+        let submitter_user = api_json_lobsters_user(item, "submitter_user")
+        let raw_comments_url = sanitize_single_line(api_json_str(item, "comments_url", ""))
+        let comments_url = if raw_comments_url.is_empty() {
+            "https://lobste.rs/s/$short_id"
+        } else {
+            raw_comments_url
+        }
+        let description_plain = sanitize_multiline(api_json_str(item, "description_plain", ""))
+        stories.push(Story {
+            short_id,
+            title,
+            url: story_url,
+            score,
+            comment_count,
+            tags,
+            submitter_user,
+            comments_url,
+            description_plain,
+            feed,
+        })
+    }
+    stories
+}
+
+// ============================================================================
+// 3. Hacker News provider
+// ============================================================================
+
+/// Fetches a page of 25 stories from Hacker News Firebase API in parallel.
+pub fn fetch_hn_stories(feed: Feed, page: u64) -> Vec<Story> needs { http.Client } fails { ApiError } {
+    let endpoint = feed.hn_endpoint()
+    let list_url = "https://hacker-news.firebaseio.com/v0/$endpoint.json"
+    let resp = api_http_get(list_url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES)?
+    let root = std.json.Cursor.new(resp.bytes())
+    let root_kind = root.kind() catch { _ => fail ApiError.Parse { detail: "Invalid HN story ID list JSON" } }
+    if !(root_kind is .Array) {
+        fail ApiError.Parse { detail: "Expected JSON array of HN story IDs" }
+    }
+
+    let ids: Vec<u64> = []
+    loop {
+        let next = root.next_elem() catch { _ => fail ApiError.Parse { detail: "Malformed HN story ID array" } }
+        let .Some(el) = next else { break }
+        let id = el.as_u64() catch { std.json.Bad { .. } => continue }
+        ids.push(id)
+    }
+
+    let effective_page: u64 = if page == 0 { 1 } else { page }
+    let start: u64 = (effective_page - 1) * API_HN_PAGE_SIZE
+    if start >= ids.len() {
+        return []
+    }
+    let end: u64 = std.num.min(ids.len(), start + API_HN_PAGE_SIZE)
+
+    let reqs: Vec<http.ClientRequest> = Vec.with_capacity(end - start)
+    for i in start..end {
+        let id = ids[i]
+        let item_url = "https://hacker-news.firebaseio.com/v0/item/$id.json"
+        reqs.push(api_build_get_request(item_url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES))
+    }
+
+    let results = http.Client.execute_all(reqs.view_of(), API_HN_CONCURRENCY)
+    let stories: Vec<Story> = []
+    for i in 0..results.len() {
+        if results.get_view(i) is .Some(res) {
+            match res {
+                .Ok(item_resp) => {
+                    if item_resp.is_ok() {
+                        if api_parse_hn_story_item(item_resp.bytes(), feed) is .Some(story) {
+                            stories.push(story)
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    stories
+}
+
+// ============================================================================
+// 4. Unified All feed (interleaved + fail-soft)
+// ============================================================================
+
+/// Fetches Lobsters Hottest and HN Top and interleaves them 1-by-1.
+/// Fail-soft: returns the surviving provider's stories if one fails.
+pub fn fetch_all_stories(page: u64) -> Vec<Story> needs { http.Client } fails { ApiError } {
+    let lob_res = try fetch_lobsters_stories(.Hottest, page)
+    let hn_res = try fetch_hn_stories(.HnTop, page)
+    match (lob_res, hn_res) {
+        (.Ok(lob), .Ok(hn)) => interleave_stories(lob, hn)
+        (.Ok(lob), .Err(_)) => lob
+        (.Err(_), .Ok(hn)) => hn
+        (.Err(e), .Err(_)) => fail e
+    }
+}
+
+// ============================================================================
+// 5. RSS 2.0 & Atom XML stream parser
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum ApiXmlField {
+    None
+    Title
+    Link
+    Guid
+    Summary
+    Content
+    Author
+    AuthorName
+}
+
+priv fn api_resolve_feed_link(base_url: str, href: str) -> str {
+    let clean = sanitize_single_line(href)
+    if clean.is_empty() {
+        return ""
+    }
+    if base_url.is_empty() {
+        return clean
+    }
+    match try std.url.resolve(base_url, clean) {
+        .Ok(u) => sanitize_single_line(u.href())
+        .Err(_) => clean
+    }
+}
+
+priv struct ApiRssDraft {
+    feed_name: str
+    clean_tag: str
+    base_url: str
+    raw_title: str
+    raw_link: str
+    fallback_link: str
+    raw_guid: str
+    raw_summary: str
+    raw_content: str
+    raw_author: str
+    raw_author_name: str
+}
+
+priv fn api_finalize_rss_entry(d: ApiRssDraft) -> Option<Story> {
+    let title = sanitize_single_line(decode_html_entities(d.raw_title))
+    if title.is_empty() {
+        return .None
+    }
+    let chosen_href = if !d.raw_link.trim().is_empty() {
+        d.raw_link
+    } else if !d.fallback_link.trim().is_empty() {
+        d.fallback_link
+    } else {
+        ""
+    }
+    let guid_clean = sanitize_single_line(d.raw_guid)
+    let resolved_url = api_resolve_feed_link(d.base_url, chosen_href)
+    let final_url = if !resolved_url.is_empty() {
+        resolved_url
+    } else if guid_clean.starts_with("http://") || guid_clean.starts_with("https://") {
+        guid_clean.clone()
+    } else {
+        ""
+    }
+
+    let id_seed = if !guid_clean.is_empty() {
+        guid_clean
+    } else if !final_url.is_empty() {
+        final_url.clone()
+    } else {
+        title.clone()
+    }
+    let hash_hex = api_format_u64_hex(api_fnv1a_64(d.feed_name, id_seed))
+    let short_id = "rss_$hash_hex"
+
+    let raw_desc = if !d.raw_summary.trim().is_empty() {
+        d.raw_summary
+    } else {
+        d.raw_content
+    }
+    let description_plain = if !raw_desc.trim().is_empty() {
+        html_to_plain_text(raw_desc)
+    } else {
+        ""
+    }
+    let submitter_user = if !d.raw_author_name.trim().is_empty() {
+        sanitize_single_line(decode_html_entities(d.raw_author_name))
+    } else {
+        sanitize_single_line(decode_html_entities(d.raw_author))
+    }
+    let tags: Vec<str> = if d.clean_tag.is_empty() { ["rss"] } else { [d.clean_tag.clone()] }
+
+    .Some(Story {
+        short_id,
+        title,
+        url: final_url.clone(),
+        score: 0,
+        comment_count: 0,
+        tags,
+        submitter_user,
+        comments_url: final_url,
+        description_plain,
+        feed: .Rss,
+    })
+}
+
+/// Stream-parses RSS 2.0 (`<item>`) or Atom (`<entry>`) XML into `Story` items.
+pub fn parse_rss_or_atom_xml(xml_bytes: [u8], feed_name: str, base_url: str) -> Vec<Story> {
+    let stories: Vec<Story> = []
+    if xml_bytes.len == 0 {
+        return stories
+    }
+
+    let start_offset: u64 = if xml_bytes.len >= 3
+        && xml_bytes[0] == 0xEF
+        && xml_bytes[1] == 0xBB
+        && xml_bytes[2] == 0xBF
+    {
+        3
+    } else {
+        0
+    }
+    let input = xml_bytes[start_offset..xml_bytes.len]
+    let clean_tag = sanitize_single_line(feed_name)
+
+    let scanner = xml.Scanner.new()
+    scanner.push(input)
+    scanner.finish()
+
+    let in_entry = false
+    let entry_depth: u64 = 0
+    let in_author = false
+    let field: ApiXmlField = .None
+
+    let title_buf = std.bytes.Bytes.new()
+    let link_buf = std.bytes.Bytes.new()
+    let fallback_link_buf = std.bytes.Bytes.new()
+    let has_alt_link = false
+    let guid_buf = std.bytes.Bytes.new()
+    let summary_buf = std.bytes.Bytes.new()
+    let content_buf = std.bytes.Bytes.new()
+    let author_buf = std.bytes.Bytes.new()
+    let author_name_buf = std.bytes.Bytes.new()
+
+    loop {
+        let step_res = try scanner.next()
+        let .Ok(step) = step_res else { break }
+        match step {
+            .NeedMore | .Eof => break
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let local = token.local(buf)
+                        if !in_entry {
+                            if api_bytes_eq_ci(local, "item") || api_bytes_eq_ci(local, "entry") {
+                                in_entry = true
+                                entry_depth = 1
+                                in_author = false
+                                field = .None
+                                title_buf.clear()
+                                link_buf.clear()
+                                fallback_link_buf.clear()
+                                has_alt_link = false
+                                guid_buf.clear()
+                                summary_buf.clear()
+                                content_buf.clear()
+                                author_buf.clear()
+                                author_name_buf.clear()
+                            }
+                        } else {
+                            entry_depth += 1
+                            if entry_depth == 2 {
+                                if api_bytes_eq_ci(local, "title") {
+                                    field = .Title
+                                } else if api_bytes_eq_ci(local, "link") {
+                                    if token.attr(buf, "href") is .Some(href_attr) {
+                                        let href = href_attr.value(buf)
+                                        let rel = match token.attr(buf, "rel") {
+                                            .Some(ra) => api_ascii_lower(ra.value(buf))
+                                            .None => ""
+                                        }
+                                        if rel.is_empty() || rel == "alternate" {
+                                            if !has_alt_link {
+                                                link_buf.clear()
+                                                link_buf.push_str(href)
+                                                has_alt_link = true
+                                            }
+                                        } else if fallback_link_buf.is_empty() {
+                                            fallback_link_buf.push_str(href)
+                                        }
+                                        field = .None
+                                    } else {
+                                        field = .Link
+                                    }
+                                } else if api_bytes_eq_ci(local, "guid") || api_bytes_eq_ci(local, "id") {
+                                    field = .Guid
+                                } else if api_bytes_eq_ci(local, "description") || api_bytes_eq_ci(local, "summary") {
+                                    field = .Summary
+                                } else if api_bytes_eq_ci(local, "content") || api_bytes_eq_ci(local, "encoded") {
+                                    field = .Content
+                                } else if api_bytes_eq_ci(local, "author") {
+                                    in_author = true
+                                    field = .Author
+                                } else if api_bytes_eq_ci(local, "creator") {
+                                    field = .Author
+                                } else {
+                                    field = .None
+                                }
+                            } else if entry_depth == 3 && in_author && api_bytes_eq_ci(local, "name") {
+                                field = .AuthorName
+                            }
+                        }
+                    }
+                    .EmptyTag => {
+                        if in_entry && entry_depth == 1 {
+                            let local = token.local(buf)
+                            if api_bytes_eq_ci(local, "link") {
+                                if token.attr(buf, "href") is .Some(href_attr) {
+                                    let href = href_attr.value(buf)
+                                    let rel = match token.attr(buf, "rel") {
+                                        .Some(ra) => api_ascii_lower(ra.value(buf))
+                                        .None => ""
+                                    }
+                                    if rel.is_empty() || rel == "alternate" {
+                                        if !has_alt_link {
+                                            link_buf.clear()
+                                            link_buf.push_str(href)
+                                            has_alt_link = true
+                                        }
+                                    } else if fallback_link_buf.is_empty() {
+                                        fallback_link_buf.push_str(href)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .EndTag => {
+                        if in_entry {
+                            let local = token.local(buf)
+                            if entry_depth == 3 && in_author && api_bytes_eq_ci(local, "name") {
+                                field = .Author
+                            } else if entry_depth == 2 {
+                                if api_bytes_eq_ci(local, "author") {
+                                    in_author = false
+                                }
+                                field = .None
+                            }
+                            if entry_depth > 0 {
+                                entry_depth -= 1
+                            }
+                            if entry_depth == 0 {
+                                in_entry = false
+                                in_author = false
+                                field = .None
+                                let maybe_story = api_finalize_rss_entry(ApiRssDraft {
+                                    feed_name: feed_name.clone(),
+                                    clean_tag: clean_tag.clone(),
+                                    base_url: base_url.clone(),
+                                    raw_title: std.text.from_utf8_lossy(title_buf.view_of()),
+                                    raw_link: std.text.from_utf8_lossy(link_buf.view_of()),
+                                    fallback_link: std.text.from_utf8_lossy(fallback_link_buf.view_of()),
+                                    raw_guid: std.text.from_utf8_lossy(guid_buf.view_of()),
+                                    raw_summary: std.text.from_utf8_lossy(summary_buf.view_of()),
+                                    raw_content: std.text.from_utf8_lossy(content_buf.view_of()),
+                                    raw_author: std.text.from_utf8_lossy(author_buf.view_of()),
+                                    raw_author_name: std.text.from_utf8_lossy(author_name_buf.view_of()),
+                                })
+                                if maybe_story is .Some(story) {
+                                    stories.push(story)
+                                    if stories.len() >= API_RSS_MAX_ITEMS {
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Text => {
+                        if in_entry {
+                            let raw = token.content(buf)
+                            match field {
+                                .Title => xml.decode_into(raw, mut title_buf)
+                                .Link => if !has_alt_link { xml.decode_into(raw, mut link_buf) }
+                                .Guid => xml.decode_into(raw, mut guid_buf)
+                                .Summary => xml.decode_into(raw, mut summary_buf)
+                                .Content => xml.decode_into(raw, mut content_buf)
+                                .Author => xml.decode_into(raw, mut author_buf)
+                                .AuthorName => xml.decode_into(raw, mut author_name_buf)
+                                .None => {}
+                            }
+                        }
+                    }
+                    .Cdata => {
+                        if in_entry {
+                            let raw = token.content(buf)
+                            match field {
+                                .Title => title_buf.push_bytes(raw)
+                                .Link => if !has_alt_link { link_buf.push_bytes(raw) }
+                                .Guid => guid_buf.push_bytes(raw)
+                                .Summary => summary_buf.push_bytes(raw)
+                                .Content => content_buf.push_bytes(raw)
+                                .Author => author_buf.push_bytes(raw)
+                                .AuthorName => author_name_buf.push_bytes(raw)
+                                .None => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    stories
+}
+
+// ============================================================================
+// 6. RSS / Atom multi-feed fetcher
+// ============================================================================
+
+/// Fetches up to 20 RSS/Atom feeds in parallel and interleaves their stories.
+pub fn fetch_rss_stories(feeds: Vec<RssFeedSource>) -> Vec<Story> needs { http.Client } fails { ApiError } {
+    if feeds.is_empty() {
+        return []
+    }
+    let limit = std.num.min(feeds.len(), API_RSS_MAX_FEEDS)
+    let active_feeds: Vec<RssFeedSource> = []
+    let reqs: Vec<http.ClientRequest> = []
+    for i in 0..limit {
+        let src = feeds[i]
+        let u = src.url.trim()
+        if !u.is_empty() {
+            active_feeds.push(src.clone())
+            reqs.push(api_build_get_request(u, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES))
+        }
+    }
+    if reqs.is_empty() {
+        return []
+    }
+
+    let results = http.Client.execute_all(reqs.view_of(), API_RSS_CONCURRENCY)
+    let per_feed: Vec<Vec<Story>> = []
+    let first_err: Option<ApiError> = .None
+    let any_ok = false
+
+    for i in 0..results.len() {
+        if results.get_view(i) is .Some(res) {
+            match res {
+                .Ok(resp) => {
+                    if resp.is_ok() {
+                        any_ok = true
+                        let src = active_feeds[i]
+                        let items = parse_rss_or_atom_xml(resp.bytes(), src.name, src.url)
+                        if !items.is_empty() {
+                            per_feed.push(items)
+                        }
+                    } else if first_err is .None {
+                        first_err = .Some(ApiError.Http {
+                            status: resp.status,
+                            detail: "HTTP ${resp.status} for ${active_feeds[i].url}",
+                        })
+                    }
+                }
+                .Err(e) => {
+                    if first_err is .None {
+                        first_err = .Some(api_map_client_error(e))
+                    }
+                }
+            }
+        }
+    }
+
+    if !any_ok {
+        if first_err is .Some(err) {
+            fail err
+        }
+        return []
+    }
+
+    let max_len: u64 = 0
+    for i in 0..per_feed.len() {
+        if per_feed[i].len() > max_len {
+            max_len = per_feed[i].len()
+        }
+    }
+    let out: Vec<Story> = []
+    for rank in 0..max_len {
+        for fi in 0..per_feed.len() {
+            if rank < per_feed[fi].len() {
+                out.push(per_feed[fi][rank].clone())
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 7. Algolia HN Search
+// ============================================================================
+
+/// Searches Hacker News stories via the Algolia Search API.
+pub fn search_hn_algolia(query: str) -> Vec<Story> needs { http.Client } fails { ApiError } {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let url: str = "https://hn.algolia.com/api/v1/search?tags=story&hitsPerPage=25&query="
+    std.url.encode_form(mut url, trimmed)
+
+    let resp = api_http_get(url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES)?
+    let root = std.json.Cursor.new(resp.bytes())
+    let root_kind = root.kind() catch { _ => fail ApiError.Parse { detail: "Invalid Algolia JSON response" } }
+    if !(root_kind is .Object) {
+        fail ApiError.Parse { detail: "Expected JSON object from Algolia" }
+    }
+
+    let opt_hits = root.opt_field("hits") catch { _ => fail ApiError.Parse { detail: "Malformed Algolia hits field" } }
+    let .Some(hits) = opt_hits else { return [] }
+    let hk = hits.kind() catch { _ => fail ApiError.Parse { detail: "Expected hits array from Algolia" } }
+    if !(hk is .Array) {
+        return []
+    }
+
+    let stories: Vec<Story> = []
+    loop {
+        let next = hits.next_elem() catch { _ => fail ApiError.Parse { detail: "Malformed Algolia hit entry" } }
+        let .Some(hit) = next else { break }
+        let ik = hit.kind() catch { std.json.Bad { .. } => continue }
+        if !(ik is .Object) {
+            continue
+        }
+        let short_id = sanitize_single_line(api_json_str(hit, "objectID", ""))
+        if !is_valid_short_id(short_id) {
+            continue
+        }
+        let title = sanitize_single_line(decode_html_entities(api_json_str(hit, "title", "")))
+        if title.is_empty() {
+            continue
+        }
+        let comments_url = "https://news.ycombinator.com/item?id=$short_id"
+        let raw_url = sanitize_single_line(api_json_str(hit, "url", ""))
+        let story_url = if raw_url.is_empty() { comments_url.clone() } else { raw_url }
+        let score = api_json_i64(hit, "points", 0)
+        let comment_count = api_json_i64(hit, "num_comments", 0)
+        let submitter_user = sanitize_single_line(api_json_str(hit, "author", ""))
+        let story_text = api_json_str(hit, "story_text", "")
+        let description_plain = if !story_text.is_empty() { html_to_plain_text(story_text) } else { "" }
+
+        stories.push(Story {
+            short_id,
+            title,
+            url: story_url,
+            score,
+            comment_count,
+            tags: ["hn"],
+            submitter_user,
+            comments_url,
+            description_plain,
+            feed: .HnTop,
+        })
+    }
+    stories
+}
+
+// ============================================================================
+// 8. Story detail & threaded comments
+// ============================================================================
+
+priv struct ApiHnNode {
+    id: u64
+    text: str
+    by: str
+    score: i64
+    is_deleted: bool
+    kids: Vec<u64>
+}
+
+@derive(Copy)
+priv struct ApiHnFrontierItem {
+    id: u64
+    depth: u64
+}
+
+priv fn api_hn_subtree_has_visible(nodes: Map<u64, ApiHnNode>, kids: Vec<u64>, depth: u64) -> bool {
+    if depth > API_HN_MAX_DEPTH {
+        return false
+    }
+    for i in 0..kids.len() {
+        let kid_id = kids[i]
+        if nodes.get_view(kid_id) is .Some(node) {
+            if !node.is_deleted || api_hn_subtree_has_visible(nodes, node.kids, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn api_emit_hn_comments_dfs(
+    nodes: Map<u64, ApiHnNode>,
+    kids: Vec<u64>,
+    depth: u64,
+    mut visited: Set<u64>,
+    mut out: Vec<Comment>,
+) {
+    if depth > API_HN_MAX_DEPTH {
+        return
+    }
+    for i in 0..kids.len() {
+        let kid_id = kids[i]
+        if visited.contains(kid_id) {
+            continue
+        }
+        let .Some(node) = nodes.lookup(kid_id) else { continue }
+        let _ = visited.insert(kid_id)
+
+        let has_children = api_hn_subtree_has_visible(nodes, node.kids, depth + 1)
+        if node.is_deleted && !has_children {
+            continue
+        }
+
+        out.push(Comment {
+            short_id: "$kid_id",
+            comment_plain: node.text,
+            score: node.score,
+            depth,
+            commenting_user: node.by,
+            is_deleted: node.is_deleted,
+        })
+        if !node.kids.is_empty() {
+            api_emit_hn_comments_dfs(nodes, node.kids, depth + 1, mut visited, mut out)
+        }
+    }
+}
+
+priv fn api_fetch_lobsters_detail(short_id: str, max_comments: u64) -> StoryDetail needs { http.Client } fails { ApiError } {
+    let url = "https://lobste.rs/s/$short_id.json"
+    let resp = api_http_get(url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES)?
+    let root = std.json.Cursor.new(resp.bytes())
+    let rk = root.kind() catch { _ => fail ApiError.Parse { detail: "Invalid Lobsters story detail JSON" } }
+    if !(rk is .Object) {
+        fail ApiError.Parse { detail: "Expected JSON object for Lobsters story detail" }
+    }
+
+    let title = sanitize_single_line(decode_html_entities(api_json_str(root, "title", "")))
+    let story_url = sanitize_single_line(api_json_str(root, "url", ""))
+    let comments: Vec<Comment> = []
+
+    let opt_comments = root.opt_field("comments") catch { std.json.Bad { .. } => .None }
+    if opt_comments is .Some(arr_ref) {
+        let arr = arr_ref
+        let ak = arr.kind() catch { std.json.Bad { .. } => .Null }
+        if ak is .Array {
+            loop {
+                if max_comments > 0 && comments.len() >= max_comments {
+                    break
+                }
+                let next = arr.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(c) = next else { break }
+                let ck = c.kind() catch { std.json.Bad { .. } => continue }
+                if !(ck is .Object) {
+                    continue
+                }
+                let cid = sanitize_single_line(api_json_str(c, "short_id", ""))
+                let raw_plain = api_json_str(c, "comment_plain", "")
+                let comment_plain = if !raw_plain.is_empty() {
+                    sanitize_multiline(raw_plain)
+                } else {
+                    let raw_html = api_json_str(c, "comment", "")
+                    if !raw_html.is_empty() { html_to_plain_text(raw_html) } else { "" }
+                }
+                let score = api_json_i64(c, "score", 0)
+                let depth = api_json_u64(c, "depth", 0)
+                let commenting_user = api_json_lobsters_user(c, "commenting_user")
+                let is_deleted = api_json_bool(c, "is_deleted", false)
+
+                comments.push(Comment {
+                    short_id: cid,
+                    comment_plain,
+                    score,
+                    depth,
+                    commenting_user,
+                    is_deleted,
+                })
+            }
+        }
+    }
+
+    StoryDetail {
+        title,
+        url: story_url,
+        comments,
+    }
+}
+
+priv fn api_fetch_hn_detail(short_id: str, max_comments: u64) -> StoryDetail needs { http.Client } fails { ApiError } {
+    let limit: u64 = if max_comments == 0 { API_HN_DEFAULT_MAX_COMMENTS } else { max_comments }
+    let story_url = "https://hacker-news.firebaseio.com/v0/item/$short_id.json"
+    let resp = api_http_get(story_url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES)?
+    let root = std.json.Cursor.new(resp.bytes())
+    let rk = root.kind() catch { _ => fail ApiError.Parse { detail: "Invalid HN story detail JSON" } }
+    if !(rk is .Object) {
+        fail ApiError.Parse { detail: "Expected JSON object for HN story detail" }
+    }
+
+    let title = sanitize_single_line(decode_html_entities(api_json_str(root, "title", "")))
+    let raw_url = sanitize_single_line(api_json_str(root, "url", ""))
+    let resolved_url = if raw_url.is_empty() {
+        "https://news.ycombinator.com/item?id=$short_id"
+    } else {
+        raw_url
+    }
+    let root_kids = api_json_u64_array(root, "kids")
+
+    let nodes: Map<u64, ApiHnNode> = Map.new()
+    let seen: Set<u64> = Set.new()
+    let frontier: Vec<ApiHnFrontierItem> = []
+    for i in 0..root_kids.len() {
+        frontier.push(ApiHnFrontierItem { id: root_kids[i], depth: 0 })
+    }
+
+    let fetched: u64 = 0
+    while !frontier.is_empty() && fetched < limit {
+        let batch_items: Vec<ApiHnFrontierItem> = []
+        let reqs: Vec<http.ClientRequest> = []
+        for i in 0..frontier.len() {
+            if fetched >= limit {
+                break
+            }
+            let item = frontier[i]
+            if item.depth > API_HN_MAX_DEPTH || seen.contains(item.id) {
+                continue
+            }
+            let _ = seen.insert(item.id)
+            fetched += 1
+            let cid = item.id
+            batch_items.push(item)
+            reqs.push(api_build_get_request(
+                "https://hacker-news.firebaseio.com/v0/item/$cid.json",
+                http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES,
+            ))
+        }
+        if reqs.is_empty() {
+            break
+        }
+
+        let results = http.Client.execute_all(reqs.view_of(), API_HN_CONCURRENCY)
+        let next_frontier: Vec<ApiHnFrontierItem> = []
+
+        for i in 0..results.len() {
+            let meta = batch_items[i]
+            if results.get_view(i) is .Some(res) {
+                match res {
+                    .Ok(item_resp) => {
+                        if !item_resp.is_ok() {
+                            continue
+                        }
+                        let c = std.json.Cursor.new(item_resp.bytes())
+                        let ck = c.kind() catch { std.json.Bad { .. } => continue }
+                        if !(ck is .Object) {
+                            continue
+                        }
+                        let item_type = api_json_str(c, "type", "")
+                        if !item_type.is_empty() && item_type != "comment" {
+                            continue
+                        }
+                        let is_deleted = api_json_bool(c, "deleted", false) || api_json_bool(c, "dead", false)
+                        let raw_text = api_json_str(c, "text", "")
+                        let text = if is_deleted {
+                            "[deleted]"
+                        } else {
+                            html_to_plain_text(raw_text)
+                        }
+                        let by = sanitize_single_line(api_json_str(c, "by", ""))
+                        let score = api_json_i64(c, "score", 0)
+                        let kids = api_json_u64_array(c, "kids")
+
+                        if meta.depth < API_HN_MAX_DEPTH {
+                            for k in 0..kids.len() {
+                                next_frontier.push(ApiHnFrontierItem {
+                                    id: kids[k],
+                                    depth: meta.depth + 1,
+                                })
+                            }
+                        }
+
+                        nodes.insert(meta.id, ApiHnNode {
+                            id: meta.id,
+                            text,
+                            by,
+                            score,
+                            is_deleted,
+                            kids,
+                        })
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+        frontier = next_frontier
+    }
+
+    let comments: Vec<Comment> = []
+    let visited: Set<u64> = Set.new()
+    api_emit_hn_comments_dfs(nodes, root_kids, 0, mut visited, mut comments)
+
+    StoryDetail {
+        title,
+        url: resolved_url,
+        comments,
+    }
+}
+
+/// Fetches story details and threaded comments for Lobsters or Hacker News.
+pub fn fetch_story_detail(feed: Feed, short_id: str, max_comments: u64) -> StoryDetail needs { http.Client } fails { ApiError } {
+    if !is_valid_short_id(short_id) {
+        fail ApiError.InvalidUrl { detail: "Invalid story short_id: $short_id" }
+    }
+    match feed.source() {
+        .Some(.Lobsters) => api_fetch_lobsters_detail(short_id, max_comments)?
+        .Some(.HackerNews) => api_fetch_hn_detail(short_id, max_comments)?
+        .Some(.Rss) | .None => StoryDetail {}
+    }
+}
+
+// ============================================================================
+// 9. Article reader (self-text, PDF, plain text, HTML)
+// ============================================================================
+
+priv fn api_is_pdf_bytes(bytes: [u8]) -> bool {
+    bytes.len >= 5
+        && bytes[0] == '%'
+        && bytes[1] == 'P'
+        && bytes[2] == 'D'
+        && bytes[3] == 'F'
+        && bytes[4] == '-'
+}
+
+priv fn api_is_pdf_url(url: str) -> bool {
+    let low = api_ascii_lower(url)
+    low.ends_with(".pdf") || low.contains(".pdf?") || low.contains(".pdf#")
+}
+
+priv fn api_find_html_tag_close(html: str, from: u64) -> Option<u64> {
+    let n = html.len()
+    let i = from
+    let quote: u8 = 0
+    while i < n {
+        let b = html.byte(i)
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn api_tag_boundary(b: u8) -> bool {
+    b == '>' || b == '/' || api_is_ascii_ws(b)
+}
+
+priv fn api_extract_html_title(html: str) -> str {
+    let n = html.len()
+    let i: u64 = 0
+    while i + 7 < n {
+        if html.byte(i) == '<' && api_str_starts_with_ci(html, i + 1, "title") {
+            let after = i + 6
+            if after < n && api_tag_boundary(html.byte(after)) {
+                let .Some(open_end) = api_find_html_tag_close(html, after) else { return "" }
+                let content_start = open_end + 1
+                let j = content_start
+                while j + 8 <= n {
+                    if html.byte(j) == '<' && html.byte(j + 1) == '/' && api_str_starts_with_ci(html, j + 2, "title") {
+                        let c_after = j + 7
+                        if c_after < n && (html.byte(c_after) == '>' || api_is_ascii_ws(html.byte(c_after))) {
+                            return sanitize_single_line(decode_html_entities(html[content_start..j]))
+                        }
+                    }
+                    j += 1
+                }
+                return ""
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn api_extract_html_region(html: str, tag: str) -> Option<str> {
+    let n = html.len()
+    let tlen = tag.len()
+    let i: u64 = 0
+    let depth: u64 = 0
+    let region_start: u64 = 0
+
+    while i + tlen + 2 <= n {
+        if html.byte(i) == '<' {
+            if i + 2 + tlen <= n && html.byte(i + 1) == '/' && api_str_starts_with_ci(html, i + 2, tag) {
+                let after = i + 2 + tlen
+                if after < n && (html.byte(after) == '>' || api_is_ascii_ws(html.byte(after))) {
+                    if depth > 0 {
+                        depth -= 1
+                        if depth == 0 {
+                            return .Some(html[region_start..i].clone())
+                        }
+                    }
+                    let close_end = api_find_html_tag_close(html, after) ?? n
+                    i = if close_end < n { close_end + 1 } else { n }
+                    continue
+                }
+            } else if i + 1 + tlen < n && api_str_starts_with_ci(html, i + 1, tag) {
+                let after = i + 1 + tlen
+                if after < n && api_tag_boundary(html.byte(after)) {
+                    let .Some(open_end) = api_find_html_tag_close(html, after) else { return .None }
+                    if depth == 0 {
+                        region_start = open_end + 1
+                    }
+                    depth += 1
+                    i = open_end + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn api_extract_pdf_text(data: [u8]) -> str fails { ApiError } {
+    let doc = pdf.parse_doc(data) catch {
+        e => fail ApiError.Unreadable { detail: "Failed to parse PDF: ${pdf.format_pdf_error(e)}" }
+    }
+    let pages = pdf.collect_pages(data, mut doc) catch {
+        e => fail ApiError.Unreadable { detail: "Failed to read PDF pages: ${pdf.format_pdf_error(e)}" }
+    }
+    let out = std.bytes.Bytes.new()
+    pdf.extract_all_text_with_limits(
+        data,
+        mut doc,
+        pages.view_of(),
+        mut out,
+        API_PDF_TEXT_LIMIT,
+        API_PDF_TEXT_LIMIT,
+    ) catch {
+        e => fail ApiError.Unreadable { detail: "Failed to extract PDF text: ${pdf.format_pdf_error(e)}" }
+    }
+    sanitize_multiline(out.into_str_lossy())
+}
+
+/// Fetches and extracts readable article text from self-text, HTML, plain text, or PDF.
+pub fn fetch_article(url: str, fallback_title: str, self_text: str) -> ArticleText needs { http.Client } fails { ApiError } {
+    let clean_fallback = sanitize_single_line(fallback_title)
+    let clean_url = sanitize_single_line(url)
+    let clean_self = sanitize_multiline(self_text)
+
+    if !clean_self.is_empty()
+        && (clean_url.is_empty()
+            || clean_url.contains("news.ycombinator.com/item")
+            || clean_url.contains("lobste.rs/s/"))
+    {
+        let links = extract_web_urls(clean_self)
+        let word_count = count_words(clean_self)
+        let read_mins = estimate_read_mins(word_count)
+        return ArticleText {
+            title: clean_fallback,
+            url: clean_url,
+            text: clean_self,
+            links,
+            word_count,
+            read_mins,
+        }
+    }
+
+    let resp = api_http_get(clean_url, API_ARTICLE_MAX_BYTES)?
+    let content_type = api_ascii_lower(resp.header("content-type") ?? "")
+    let body_bytes = resp.bytes()
+
+    let title = clean_fallback.clone()
+    let text: str = ""
+
+    if api_is_pdf_bytes(body_bytes) || content_type.starts_with("application/pdf") || api_is_pdf_url(clean_url) {
+        text = api_extract_pdf_text(body_bytes)?
+    } else if content_type.starts_with("text/plain")
+        || content_type.starts_with("text/markdown")
+        || content_type.starts_with("text/x-markdown")
+    {
+        text = sanitize_multiline(std.text.from_utf8_lossy(body_bytes))
+    } else {
+        let raw_html = std.text.from_utf8_lossy(body_bytes)
+        let html_title = api_extract_html_title(raw_html)
+        if !html_title.is_empty() {
+            title = html_title
+        }
+
+        let extracted: str = ""
+        if api_extract_html_region(raw_html, "article") is .Some(article_html) {
+            if article_html.len() > API_MIN_REGION_CHARS {
+                let candidate = html_to_plain_text(article_html)
+                if candidate.len() >= API_MIN_READABLE_CHARS {
+                    extracted = candidate
+                }
+            }
+        }
+        if extracted.is_empty() {
+            if api_extract_html_region(raw_html, "main") is .Some(main_html) {
+                if main_html.len() > API_MIN_REGION_CHARS {
+                    let candidate = html_to_plain_text(main_html)
+                    if candidate.len() >= API_MIN_READABLE_CHARS {
+                        extracted = candidate
+                    }
+                }
+            }
+        }
+        if extracted.is_empty() {
+            extracted = html_to_plain_text(raw_html)
+        }
+        text = extracted
+    }
+
+    if text.len() < API_MIN_READABLE_CHARS {
+        fail ApiError.Unreadable {
+            detail: "Page returned too little readable text (possibly JS-only or paywalled). Press 'o' to open in browser.",
+        }
+    }
+
+    let links = extract_web_urls(text)
+    let word_count = count_words(text)
+    let read_mins = estimate_read_mins(word_count)
+    ArticleText {
+        title,
+        url: clean_url,
+        text,
+        links,
+        word_count,
+        read_mins,
+    }
+}
