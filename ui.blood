@@ -1,0 +1,1646 @@
+namespace pincer
+
+/// Renders the entire `pincer` terminal UI declaratively into `tui.View<Msg>`.
+pub fn draw_app(app: App, mut v: tui.View<Msg>) {
+    let p = Palette.for_theme(app.theme, app.high_contrast)
+    let th = p.to_tui_theme()
+    let vw = v.width()
+    let vh = v.height()
+
+    v.with_theme(th) { mut v =>
+        v.col(tui.Box { width: .Fill, height: .Fill, background: p.bg, clip: true }) { mut v =>
+            ui_draw_header(app, p, vw, mut v)
+            ui_draw_tab_bar(app, p, vw, mut v)
+
+            let chrome_rows: u16 = 3 + (if app.prompt != .None { 1 } else { 0 })
+            let content_h: u64 = if vh > chrome_rows { (vh - chrome_rows).to_u64() } else { 1 }
+
+            v.col(tui.Box { width: .Fill, height: .Fill, background: p.bg, clip: true }) { mut v =>
+                match app.view {
+                    .List => ui_draw_list_view(app, p, vw, content_h, mut v)
+                    .Comments => ui_draw_comments_view(app, p, vw, content_h, mut v)
+                    .Article => ui_draw_article_view(app, p, vw, content_h, mut v)
+                }
+            }
+
+            if app.prompt != .None {
+                ui_draw_prompt_bar(app, p, mut v)
+            }
+
+            ui_draw_status_bar(app, p, vw, mut v)
+        }
+
+        match app.overlay {
+            .None => ()
+            .Help => ui_draw_help_overlay(p, vw, vh, mut v)
+            .ThemePicker => ui_draw_theme_picker_overlay(app, p, vw, vh, mut v)
+            .LinkPicker => ui_draw_link_picker_overlay(app, p, vw, vh, mut v)
+        }
+    }
+}
+
+// --- Top Header & Clickable Tab Bar ---
+
+priv fn ui_draw_header(app: App, p: Palette, vw: u16, mut v: tui.View<Msg>) {
+    v.row_keyed("header_banner", tui.Box {
+        width: .Fill
+        height: .fixed(1)
+        background: p.banner_bg
+        padding: .x(1)
+        gap: 1
+        align: .Center
+        clip: true
+    }) { mut v =>
+        v.text(">< pincer", tui.TextOptions {
+            foreground: p.accent
+            background: p.banner_bg
+            bold: true
+        })
+
+        let subtitle = match app.list_source {
+            .Bookmarks => "Saved (${app.bookmarks.len()})"
+            .GlobalSearch => "Search"
+            .Feed => "${app.feed.label()} · p.${app.page}"
+        }
+        v.text(subtitle, tui.TextOptions {
+            foreground: p.muted
+            background: p.banner_bg
+            cut: .Right
+        })
+
+        v.spacer(.Fill, .fixed(1))
+
+        if app.list_source == .GlobalSearch && !app.search_query.is_empty() {
+            v.text("SEARCH: ${ui_single_line(app.search_query)}", tui.TextOptions {
+                foreground: p.warning
+                background: p.banner_bg
+                bold: true
+                cut: .Right
+            })
+        } else if !app.local_filter.is_empty() {
+            v.text("FILTER: ${ui_single_line(app.local_filter)}", tui.TextOptions {
+                foreground: p.accent
+                background: p.banner_bg
+                bold: true
+                cut: .Right
+            })
+        }
+
+        if app.hide_read {
+            v.text("UNREAD", tui.TextOptions {
+                foreground: p.saved
+                background: p.banner_bg
+                bold: true
+            })
+        }
+
+        let density_lbl = match app.density {
+            .Compact => "COMPACT"
+            .Cozy => "COZY"
+        }
+        let density_fg = match app.density {
+            .Compact => p.muted
+            .Cozy => p.accent
+        }
+        v.text(density_lbl, tui.TextOptions {
+            foreground: density_fg
+            background: p.banner_bg
+        })
+
+        let nav_lbl = match app.nav_mode {
+            .Paged => "PAGED"
+            .Infinite => "INF"
+        }
+        v.text(nav_lbl, tui.TextOptions {
+            foreground: p.muted
+            background: p.banner_bg
+        })
+
+        if app.split_pane {
+            v.text("SPLIT", tui.TextOptions {
+                foreground: p.success
+                background: p.banner_bg
+                bold: true
+            })
+        }
+
+        if vw >= 72 {
+            v.text(app.theme.display_name(), tui.TextOptions {
+                foreground: p.muted
+                background: p.banner_bg
+            })
+        }
+    }
+}
+
+priv fn ui_draw_tab_bar(app: App, p: Palette, vw: u16, mut v: tui.View<Msg>) {
+    v.row_keyed("tab_bar", tui.Box {
+        width: .Fill
+        height: .fixed(1)
+        background: p.surface
+        padding: .x(1)
+        gap: 1
+        align: .Center
+        clip: true
+    }) { mut v =>
+        for i in 0..8 {
+            let f = ALL_FEEDS[i]
+            let active = app.list_source == .Feed && app.feed == f
+            let st = if active {
+                tui.Style {
+                    foreground: p.chip_fg
+                    background: p.accent
+                    bold: true
+                }
+            } else {
+                tui.Style {
+                    foreground: p.muted
+                }
+            }
+            v.badge(f.short_tab(), st)
+            v.on_click(Msg.SelectTab { idx: i })
+        }
+
+        let saved_active = app.list_source == .Bookmarks
+        let saved_st = if saved_active {
+            tui.Style {
+                foreground: p.chip_fg
+                background: p.accent
+                bold: true
+            }
+        } else {
+            tui.Style {
+                foreground: p.saved
+            }
+        }
+        v.badge("B:Saved", saved_st)
+        v.on_click(Msg.ToggleBookmarks)
+
+        if vw >= 96 {
+            v.spacer(.Fill, .fixed(1))
+            let view_lbl = match app.view {
+                .List => "LIST"
+                .Comments => "COMMENTS"
+                .Article => "ARTICLE"
+            }
+            v.text(view_lbl, tui.TextOptions {
+                foreground: p.muted
+                background: p.surface
+            })
+        }
+    }
+}
+
+// --- List View & Split-Pane Preview ---
+
+priv fn ui_draw_list_view(app: App, p: Palette, vw: u16, content_h: u64, mut v: tui.View<Msg>) {
+    let visible = app.visible_stories()
+    let is_split = app.split_pane && vw >= 100
+
+    if is_split {
+        let preview_w: u64 = ((vw.to_u64() * 42) / 100)
+        let inner_pw: u64 = if preview_w > 4 { preview_w - 4 } else { 20 }
+        v.row(tui.Box { width: .Fill, height: .Fill, background: p.bg }) { mut v =>
+            v.col(tui.Box { width: .Percent(58), height: .Fill, background: p.bg, clip: true }) { mut v =>
+                ui_draw_story_list(app, visible, p, content_h, mut v)
+            }
+            v.col(tui.Box {
+                width: .Fill
+                height: .Fill
+                border: .LeftThin
+                border_color: p.border
+                background: p.surface
+                padding: .x(1)
+                clip: true
+            }) { mut v =>
+                ui_draw_preview_pane(app, visible, p, inner_pw, content_h, mut v)
+            }
+        }
+    } else {
+        ui_draw_story_list(app, visible, p, content_h, mut v)
+    }
+}
+
+priv fn ui_draw_story_list(app: App, visible: Vec<Story>, p: Palette, content_h: u64, mut v: tui.View<Msg>) {
+    if (app.loading_stories || app.loading_search) && visible.is_empty() {
+        let glyph = tui.kit.spinner_glyph(app.spinner_frame)
+        let msg = if app.loading_search {
+            "Searching \"${app.search_query}\"..."
+        } else {
+            "Loading ${app.feed.label()}..."
+        }
+        v.col(tui.Box { width: .Fill, height: .Fill, padding: .xy(2, 1), gap: 1 }) { mut v =>
+            v.text("$glyph $msg", tui.TextOptions { foreground: p.accent, bold: true })
+            for _i in 0..4 {
+                v.text("░░░░  ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  ░░░░", tui.TextOptions {
+                    foreground: p.border
+                    dim: true
+                })
+            }
+        }
+        return
+    }
+
+    if visible.is_empty() {
+        let hint = if !app.local_filter.is_empty() {
+            "No stories match \"${ui_single_line(app.local_filter)}\" — press Esc to clear filter"
+        } else if app.list_source == .Bookmarks {
+            "No saved stories yet — press s on any story to bookmark it"
+        } else if app.list_source == .GlobalSearch {
+            "No search results for \"${ui_single_line(app.search_query)}\" — press S to search again or Esc to return"
+        } else if app.feed == .Rss && app.rss_feeds.is_empty() {
+            "No RSS feeds configured — add feeds in ~/.config/pincer/config.json"
+        } else if app.hide_read {
+            "All stories are read — press u to show read stories"
+        } else {
+            "No stories loaded — press r to reload"
+        }
+        v.col(tui.Box { width: .Fill, height: .Fill, padding: .xy(2, 2) }) { mut v =>
+            v.text(hint, tui.TextOptions { foreground: p.muted, italic: true, wrap: true })
+        }
+        return
+    }
+
+    let row_h: u64 = match app.density {
+        .Compact => 1
+        .Cozy => 2
+    }
+    let max_items = std.num.max<u64>(1, content_h / row_h)
+    let start = app.list_scroll
+    if start > app.selected {
+        start = app.selected
+    }
+    if app.selected >= start + max_items {
+        start = app.selected - max_items + 1
+    }
+    if start >= visible.len() {
+        start = 0
+    }
+    let end = std.num.min<u64>(visible.len(), start + max_items)
+
+    v.col(tui.Box { width: .Fill, height: .Fill, background: p.bg, clip: true }) { mut v =>
+        for idx in start..end {
+            let story = visible[idx]
+            let is_sel = idx == app.selected
+            let key = story.key()
+            let is_read = app.is_read(key)
+            let is_saved = app.is_bookmarked(key)
+
+            match app.density {
+                .Compact => ui_draw_compact_row(story, idx, is_sel, is_read, is_saved, p, mut v)
+                .Cozy => ui_draw_cozy_card(story, idx, is_sel, is_read, is_saved, p, mut v)
+            }
+        }
+    }
+}
+
+priv fn ui_draw_compact_row(
+    story: Story,
+    idx: u64,
+    is_sel: bool,
+    is_read: bool,
+    is_saved: bool,
+    p: Palette,
+    mut v: tui.View<Msg>,
+) {
+    let row_bg = if is_sel { p.selected_bg } else { p.bg }
+    let score_col = score_heat_color(p, story.score)
+    let badge = story.content_badge()
+    let dom = story.domain()
+    let title = ui_single_line(story.title)
+    let title_fg = if is_read && !is_sel { p.muted } else { p.text }
+
+    v.row_keyed("story_$idx", tui.Box {
+        width: .Fill
+        height: .fixed(1)
+        background: row_bg
+        clip: true
+    }) { mut v =>
+        v.rich(tui.TextOptions {
+            width: .Fill
+            height: .fixed(1)
+            background: row_bg
+            cut: .Right
+        }) { mut v =>
+            if is_sel {
+                v.span("▎", tui.Style { foreground: p.selected_bar, bold: true })
+            } else {
+                v.span(" ", tui.Style { foreground: p.muted })
+            }
+
+            if is_read {
+                v.span("✓", tui.Style { foreground: p.success })
+            } else {
+                v.span(" ", tui.Style { foreground: p.muted })
+            }
+
+            if is_saved {
+                v.span("★", tui.Style { foreground: p.saved })
+            } else {
+                v.span(" ", tui.Style { foreground: p.muted })
+            }
+
+            v.span(" ${story.feed.source_badge()} ", tui.Style { foreground: p.muted })
+            v.span("▲ ${ui_pad_left_i64(story.score, 4)} ", tui.Style {
+                foreground: score_col
+                bold: story.score >= 100
+            })
+
+            if !badge.is_empty() {
+                v.span("$badge ", tui.Style {
+                    foreground: ui_badge_color(p, badge)
+                    bold: true
+                })
+            }
+
+            v.span(title, tui.Style {
+                foreground: title_fg
+                bold: is_sel
+                dim: is_read && !is_sel
+            })
+
+            if !dom.is_empty() {
+                v.span(" ($dom)", tui.Style {
+                    foreground: p.muted
+                    italic: true
+                })
+            }
+        }
+
+        let comment_fg = if story.comment_count >= 50 { p.accent } else { p.muted }
+        v.text(" 💬 ${story.comment_count} ", tui.TextOptions {
+            foreground: comment_fg
+            background: row_bg
+        })
+    }
+    v.on_click(Msg.ClickStory { idx: idx })
+}
+
+priv fn ui_draw_cozy_card(
+    story: Story,
+    idx: u64,
+    is_sel: bool,
+    is_read: bool,
+    is_saved: bool,
+    p: Palette,
+    mut v: tui.View<Msg>,
+) {
+    let row_bg = if is_sel { p.selected_bg } else { p.bg }
+    let score_col = score_heat_color(p, story.score)
+    let heat_bar = score_heat_bar(story.score)
+    let badge = story.content_badge()
+    let dom = story.domain()
+    let title = ui_single_line(story.title)
+    let title_fg = if is_read && !is_sel { p.muted } else { p.text }
+
+    v.col_keyed("story_$idx", tui.Box {
+        width: .Fill
+        height: .fixed(2)
+        background: row_bg
+        clip: true
+    }) { mut v =>
+        // Line 1: selection bar, heat micro-bar, aligned score, content pill, bold title
+        v.row(tui.Box { width: .Fill, height: .fixed(1), background: row_bg }) { mut v =>
+            v.rich(tui.TextOptions {
+                width: .Fill
+                height: .fixed(1)
+                background: row_bg
+                cut: .Right
+            }) { mut v =>
+                if is_sel {
+                    v.span("▎", tui.Style { foreground: p.selected_bar, bold: true })
+                } else {
+                    v.span(" ", tui.Style { foreground: p.muted })
+                }
+                v.span("$heat_bar ", tui.Style { foreground: score_col })
+                v.span("▲ ${ui_pad_left_i64(story.score, 4)} ", tui.Style {
+                    foreground: score_col
+                    bold: story.score >= 100
+                })
+                if !badge.is_empty() {
+                    v.span("$badge ", tui.Style {
+                        foreground: ui_badge_color(p, badge)
+                        bold: true
+                    })
+                }
+                v.span(title, tui.Style {
+                    foreground: title_fg
+                    bold: !is_read || is_sel
+                    dim: is_read && !is_sel
+                })
+            }
+        }
+
+        // Line 2: indented read/saved cues, source badge, tag chips, italic domain, @user, comment count
+        v.row(tui.Box { width: .Fill, height: .fixed(1), background: row_bg }) { mut v =>
+            v.rich(tui.TextOptions {
+                width: .Fill
+                height: .fixed(1)
+                background: row_bg
+                cut: .Right
+            }) { mut v =>
+                if is_sel {
+                    v.span("▎", tui.Style { foreground: p.selected_bar, bold: true })
+                } else {
+                    v.span(" ", tui.Style { foreground: p.muted })
+                }
+                v.span("  ", tui.Style { foreground: p.muted })
+                if is_read {
+                    v.span("✓ ", tui.Style { foreground: p.success })
+                }
+                if is_saved {
+                    v.span("★ ", tui.Style { foreground: p.saved })
+                }
+                v.span("${story.feed.source_badge()} ", tui.Style { foreground: p.muted })
+
+                let tag_limit = std.num.min<u64>(4, story.tags.len())
+                for ti in 0..tag_limit {
+                    let tg = story.tags[ti]
+                    v.span("#$tg ", tui.Style { foreground: tag_color_for(p, tg) })
+                }
+
+                if !dom.is_empty() {
+                    v.span("$dom ", tui.Style { foreground: p.muted, italic: true })
+                }
+
+                if !story.submitter_user.is_empty() {
+                    v.span("@${story.submitter_user}", tui.Style { foreground: p.muted })
+                }
+            }
+
+            let comment_fg = if story.comment_count >= 50 { p.accent } else { p.muted }
+            v.text(" 💬 ${story.comment_count} ", tui.TextOptions {
+                foreground: comment_fg
+                background: row_bg
+            })
+        }
+    }
+    v.on_click(Msg.ClickStory { idx: idx })
+}
+
+priv fn ui_draw_preview_pane(
+    app: App,
+    visible: Vec<Story>,
+    p: Palette,
+    inner_pw: u64,
+    content_h: u64,
+    mut v: tui.View<Msg>,
+) {
+    if visible.is_empty() || app.selected >= visible.len() {
+        v.text("Select a story to preview", tui.TextOptions {
+            foreground: p.muted
+            background: p.surface
+            italic: true
+        })
+        return
+    }
+
+    let story = visible[app.selected]
+    let dom = story.domain()
+    let score_col = score_heat_color(p, story.score)
+    let badge = story.content_badge()
+    let title_lines: Vec<str> = []
+    ui_wrap_paragraph(ui_single_line(story.title), inner_pw, mut title_lines)
+    let title_show = std.num.min<u64>(2, title_lines.len())
+
+    for ti in 0..title_show {
+        v.text(title_lines[ti], tui.TextOptions {
+            foreground: p.text
+            background: p.surface
+            bold: true
+            cut: .Right
+        })
+    }
+
+    v.rich(tui.TextOptions {
+        width: .Fill
+        height: .fixed(1)
+        background: p.surface
+        cut: .Right
+    }) { mut v =>
+        v.span("${story.feed.source_badge()} ", tui.Style { foreground: p.muted })
+        if !badge.is_empty() {
+            v.span("$badge ", tui.Style { foreground: ui_badge_color(p, badge), bold: true })
+        }
+        v.span("▲ ${story.score}", tui.Style { foreground: score_col, bold: story.score >= 100 })
+        v.span(" · 💬 ${story.comment_count}", tui.Style { foreground: p.muted })
+        if !story.submitter_user.is_empty() {
+            v.span(" · @${story.submitter_user}", tui.Style { foreground: p.muted })
+        }
+        if !dom.is_empty() {
+            v.span(" · $dom", tui.Style { foreground: p.link, italic: true })
+        }
+    }
+
+    let header_used: u64 = title_show + 2
+    if !story.tags.is_empty() {
+        v.rich(tui.TextOptions {
+            width: .Fill
+            height: .fixed(1)
+            background: p.surface
+            cut: .Right
+        }) { mut v =>
+            let n = std.num.min<u64>(6, story.tags.len())
+            for i in 0..n {
+                let tg = story.tags[i]
+                v.span("#$tg ", tui.Style { foreground: tag_color_for(p, tg) })
+            }
+        }
+        header_used += 1
+    }
+
+    v.divider(tui.DividerOptions { foreground: p.border, background: p.surface })
+
+    // Build flat scrollable preview lines (description + cached/loaded preview comments)
+    let body_lines: Vec<str> = []
+    let body_kinds: Vec<u8> = [] // 0=normal, 1=muted, 2=accent/author, 3=quote
+
+    if !story.description_plain.is_empty() {
+        let desc_raw = story.description_plain.lines()
+        for dl in desc_raw {
+            let trimmed = dl.trim()
+            if trimmed.is_empty() {
+                body_lines.push("")
+                body_kinds.push(0)
+            } else {
+                let is_q = trimmed.starts_with(">")
+                let wrapped: Vec<str> = []
+                ui_wrap_paragraph(ui_sanitize(trimmed), inner_pw, mut wrapped)
+                for wl in wrapped {
+                    body_lines.push(wl.clone())
+                    body_kinds.push(if is_q { 3 } else { 0 })
+                }
+            }
+        }
+        body_lines.push("")
+        body_kinds.push(0)
+    }
+
+    if app.preview_loading {
+        let glyph = tui.kit.spinner_glyph(app.spinner_frame)
+        body_lines.push("$glyph Loading preview comments...")
+        body_kinds.push(2)
+    } else if !app.preview_comments.is_empty() {
+        body_lines.push("Preview Comments (${app.preview_comments.len()})")
+        body_kinds.push(2)
+        let max_c = std.num.min<u64>(12, app.preview_comments.len())
+        for ci in 0..max_c {
+            let c = app.preview_comments[ci]
+            let author = if c.is_deleted { "[deleted]" } else if c.commenting_user.is_empty() { "anon" } else { c.commenting_user }
+            let op_mark = if !story.submitter_user.is_empty() && c.commenting_user == story.submitter_user { " [OP]" } else { "" }
+            body_lines.push("@$author$op_mark · ▲ ${c.score}")
+            body_kinds.push(2)
+            let c_raw = c.comment_plain.lines()
+            let max_cl = std.num.min<u64>(4, c_raw.len())
+            for li in 0..max_cl {
+                let trimmed = c_raw[li].trim()
+                if !trimmed.is_empty() {
+                    let is_q = trimmed.starts_with(">")
+                    let wrapped: Vec<str> = []
+                    ui_wrap_paragraph(ui_sanitize(trimmed), inner_pw, mut wrapped)
+                    for wl in wrapped {
+                        body_lines.push(wl.clone())
+                        body_kinds.push(if is_q { 3 } else { 0 })
+                    }
+                }
+            }
+            body_lines.push("")
+            body_kinds.push(0)
+        }
+    } else if story.description_plain.is_empty() {
+        body_lines.push("Press Enter for comments or a to read article.")
+        body_kinds.push(1)
+    }
+
+    let avail = if content_h > header_used { content_h - header_used } else { 1 }
+    let start = if app.preview_scroll < body_lines.len() {
+        app.preview_scroll
+    } else if body_lines.len() > 0 {
+        body_lines.len() - 1
+    } else {
+        0
+    }
+    let end = std.num.min<u64>(body_lines.len(), start + avail)
+
+    for i in start..end {
+        let line = body_lines[i]
+        let kind = body_kinds[i]
+        if line.is_empty() {
+            v.text(" ", tui.TextOptions { foreground: p.muted, background: p.surface })
+        } else if kind == 2 {
+            v.text(line, tui.TextOptions { foreground: p.accent, background: p.surface, bold: true, cut: .Right })
+        } else if kind == 3 {
+            v.text(line, tui.TextOptions { foreground: p.quote, background: p.surface, italic: true, cut: .Right })
+        } else if kind == 1 {
+            v.text(line, tui.TextOptions { foreground: p.muted, background: p.surface, italic: true, cut: .Right })
+        } else {
+            v.text(line, tui.TextOptions { foreground: p.text, background: p.surface, cut: .Right })
+        }
+    }
+}
+
+// --- Comments View ---
+
+priv fn ui_draw_comments_view(app: App, p: Palette, vw: u16, content_h: u64, mut v: tui.View<Msg>) {
+    let story_title = if app.active_story is .Some(st) { ui_single_line(st.title) } else { "Comments" }
+    let story_submitter = if app.active_story is .Some(st) { st.submitter_user.clone() } else { "" }
+    let story_domain = if app.active_story is .Some(st) { st.domain() } else { "" }
+    let story_score: i64 = if app.active_story is .Some(st) { st.score } else { 0 }
+    let story_badge = if app.active_story is .Some(st) { st.feed.source_badge() } else { "[C]" }
+    let content_badge = if app.active_story is .Some(st) { st.content_badge() } else { "" }
+
+    // Story header bar
+    v.col(tui.Box {
+        width: .Fill
+        height: .fixed(2)
+        background: p.surface
+        padding: .x(1)
+        clip: true
+    }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .fixed(1), background: p.surface, gap: 1 }) { mut v =>
+            v.rich(tui.TextOptions {
+                width: .Fill
+                height: .fixed(1)
+                background: p.surface
+                cut: .Right
+            }) { mut v =>
+                v.span("$story_badge ", tui.Style { foreground: p.muted })
+                if !content_badge.is_empty() {
+                    v.span("$content_badge ", tui.Style { foreground: ui_badge_color(p, content_badge), bold: true })
+                }
+                v.span(story_title, tui.Style { foreground: p.text, bold: true })
+            }
+            if app.loading_detail {
+                let glyph = tui.kit.spinner_glyph(app.spinner_frame)
+                v.text("$glyph Loading...", tui.TextOptions {
+                    foreground: p.accent
+                    background: p.surface
+                    bold: true
+                })
+            }
+        }
+        v.row(tui.Box { width: .Fill, height: .fixed(1), background: p.surface, gap: 1 }) { mut v =>
+            v.rich(tui.TextOptions {
+                width: .Fill
+                height: .fixed(1)
+                background: p.surface
+                cut: .Right
+            }) { mut v =>
+                v.span("▲ $story_score", tui.Style { foreground: score_heat_color(p, story_score), bold: story_score >= 100 })
+                if !story_submitter.is_empty() {
+                    v.span(" · @$story_submitter", tui.Style { foreground: p.accent })
+                }
+                if !story_domain.is_empty() {
+                    v.span(" · $story_domain", tui.Style { foreground: p.link, italic: true })
+                }
+                v.span(" · ${app.comments.len()} comments", tui.Style { foreground: p.muted })
+            }
+            if !app.comment_search.is_empty() {
+                v.text("find: \"${ui_single_line(app.comment_search)}\"", tui.TextOptions {
+                    foreground: p.warning
+                    background: p.surface
+                })
+            }
+        }
+    }
+
+    v.divider(tui.DividerOptions { foreground: p.border, background: p.bg })
+
+    let body_h: u64 = if content_h > 3 { content_h - 3 } else { 1 }
+    let vis = app.visible_comment_indices()
+
+    if app.loading_detail && vis.is_empty() {
+        let glyph = tui.kit.spinner_glyph(app.spinner_frame)
+        v.col(tui.Box { width: .Fill, height: .Fill, padding: .xy(2, 1) }) { mut v =>
+            v.text("$glyph Loading threaded comments...", tui.TextOptions { foreground: p.accent, bold: true })
+        }
+        return
+    }
+
+    if vis.is_empty() {
+        v.col(tui.Box { width: .Fill, height: .Fill, padding: .xy(2, 1) }) { mut v =>
+            v.text("No comments yet — press a to read article or Esc to return", tui.TextOptions {
+                foreground: p.muted
+                italic: true
+            })
+        }
+        return
+    }
+
+    let inner_w: u64 = if vw > 2 { (vw - 2).to_u64() } else { 20 }
+
+    // Ensure selected comment is inside the visible scroll window
+    let start = app.comment_scroll
+    if start > app.comment_selected {
+        start = app.comment_selected
+    }
+    if start >= vis.len() {
+        start = 0
+    }
+    // If selected comment would be pushed past body_h, advance start so it stays visible
+    while start < app.comment_selected {
+        let est = ui_estimate_comments_rows(app, vis, start, app.comment_selected, inner_w)
+        if est <= body_h { break }
+        start += 1
+    }
+
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .x(1), background: p.bg, clip: true }) { mut v =>
+        let rows_used: u64 = 0
+        for pos in start..vis.len() {
+            if rows_used >= body_h { break }
+            let raw_idx = vis[pos]
+            let c = app.comments[raw_idx]
+            let is_sel = pos == app.comment_selected
+            let c_bg = if is_sel { p.selected_bg } else { p.bg }
+            let is_folded = !c.short_id.is_empty() && app.folded_comments.contains(c.short_id)
+            let is_op = !story_submitter.is_empty() && c.commenting_user == story_submitter
+            let capped_depth = if c.depth > 8 { 8 } else { c.depth }
+            let is_last_sibling = pos + 1 >= vis.len() || app.comments[vis[pos + 1]].depth < c.depth
+
+            // Comment header line
+            v.rich(tui.TextOptions {
+                width: .Fill
+                height: .fixed(1)
+                background: c_bg
+                cut: .Right
+            }) { mut v =>
+                if is_sel {
+                    v.span("▶ ", tui.Style { foreground: p.selected_bar, bold: true })
+                } else {
+                    v.span("  ", tui.Style { foreground: p.muted })
+                }
+
+                for d in 0..capped_depth {
+                    let rail_col = p.rails[d % 5]
+                    if d + 1 == capped_depth {
+                        let conn = if is_last_sibling { "└─" } else { "├─" }
+                        v.span(conn, tui.Style { foreground: rail_col })
+                    } else {
+                        v.span("│ ", tui.Style { foreground: rail_col })
+                    }
+                }
+
+                let author = if c.is_deleted {
+                    "[deleted]"
+                } else if c.commenting_user.is_empty() {
+                    "anon"
+                } else {
+                    c.commenting_user
+                }
+                v.span(author, tui.Style {
+                    foreground: if c.is_deleted { p.muted } else { p.accent }
+                    bold: !c.is_deleted
+                    italic: c.is_deleted
+                })
+
+                if is_op {
+                    v.span(" ", tui.Style {})
+                    v.span(" OP ", tui.Style {
+                        foreground: p.op_fg
+                        background: p.op_bg
+                        bold: true
+                    })
+                }
+
+                if c.score != 0 {
+                    v.span("  ▲ ${c.score}", tui.Style {
+                        foreground: score_heat_color(p, c.score)
+                        bold: c.score >= 100
+                    })
+                }
+
+                if is_folded {
+                    let hidden = app.folded_descendant_count(raw_idx)
+                    v.span("  ▸ [collapsed] (+$hidden replies)", tui.Style {
+                        foreground: p.warning
+                        bold: true
+                    })
+                }
+            }
+            rows_used += 1
+
+            // Comment body lines (when not folded)
+            if !is_folded && rows_used < body_h {
+                let prefix_cols = 2 + (capped_depth + 1) * 2
+                let body_w = if inner_w > prefix_cols + 8 { inner_w - prefix_cols } else { 12 }
+                let raw_lines = c.comment_plain.lines()
+
+                for li in 0..raw_lines.len() {
+                    if rows_used >= body_h { break }
+                    let raw = ui_sanitize(raw_lines[li])
+                    let trimmed = raw.trim()
+                    if trimmed.is_empty() {
+                        v.rich(tui.TextOptions { width: .Fill, height: .fixed(1), background: c_bg }) { mut v =>
+                            v.span("  ", tui.Style {})
+                            for d in 0..=capped_depth {
+                                v.span("│ ", tui.Style { foreground: p.rails[d % 5] })
+                            }
+                        }
+                        rows_used += 1
+                        continue
+                    }
+
+                    let is_quote = trimmed.starts_with(">")
+                    let is_bullet = !is_quote && (trimmed.starts_with("• ") || trimmed.starts_with("- ") || trimmed.starts_with("* "))
+                    let wrapped: Vec<str> = []
+                    ui_wrap_paragraph(trimmed, body_w, mut wrapped)
+
+                    for wi in 0..wrapped.len() {
+                        if rows_used >= body_h { break }
+                        let seg = wrapped[wi]
+                        v.rich(tui.TextOptions {
+                            width: .Fill
+                            height: .fixed(1)
+                            background: c_bg
+                            cut: .Right
+                        }) { mut v =>
+                            v.span("  ", tui.Style {})
+                            for d in 0..=capped_depth {
+                                v.span("│ ", tui.Style { foreground: p.rails[d % 5] })
+                            }
+                            if is_quote {
+                                v.span(seg, tui.Style { foreground: p.quote, italic: true })
+                            } else if is_bullet && wi == 0 {
+                                let rest = if seg.starts_with("• ") {
+                                    seg[4..].clone()
+                                } else {
+                                    seg[2..].clone()
+                                }
+                                v.span("• ", tui.Style { foreground: p.accent, bold: true })
+                                ui_emit_inline_spans(rest, p.text, c_bg, false, p, mut v)
+                            } else {
+                                ui_emit_inline_spans(seg, p.text, c_bg, false, p, mut v)
+                            }
+                        }
+                        rows_used += 1
+                    }
+                }
+            }
+
+            if rows_used < body_h {
+                v.text(" ", tui.TextOptions { foreground: p.muted, background: p.bg })
+                rows_used += 1
+            }
+        }
+    }
+}
+
+priv fn ui_estimate_comments_rows(app: App, vis: Vec<u64>, from: u64, to_incl: u64, inner_w: u64) -> u64 {
+    let total: u64 = 0
+    for pos in from..=to_incl {
+        let raw_idx = vis[pos]
+        let c = app.comments[raw_idx]
+        total += 1 // header
+        let is_folded = !c.short_id.is_empty() && app.folded_comments.contains(c.short_id)
+        if !is_folded {
+            let capped_depth = if c.depth > 8 { 8 } else { c.depth }
+            let prefix_cols = 2 + (capped_depth + 1) * 2
+            let body_w = if inner_w > prefix_cols + 8 { inner_w - prefix_cols } else { 12 }
+            let raw_lines = c.comment_plain.lines()
+            for rl in raw_lines {
+                let t = rl.trim()
+                if t.is_empty() {
+                    total += 1
+                } else {
+                    let wrapped: Vec<str> = []
+                    ui_wrap_paragraph(t, body_w, mut wrapped)
+                    total += wrapped.len()
+                }
+            }
+        }
+        total += 1 // spacer
+    }
+    total
+}
+
+// --- Article View ---
+
+priv fn ui_draw_article_view(app: App, p: Palette, vw: u16, content_h: u64, mut v: tui.View<Msg>) {
+    let col_w: u16 = if vw > 86 { 86 } else { vw }
+    let inner_w: u64 = if col_w > 2 { (col_w - 2).to_u64() } else { 20 }
+
+    v.row(tui.Box {
+        width: .Fill
+        height: .Fill
+        justify: .Center
+        background: p.bg
+        clip: true
+    }) { mut v =>
+        v.col(tui.Box {
+            width: .fixed(col_w)
+            height: .Fill
+            padding: .x(1)
+            background: p.bg
+            clip: true
+        }) { mut v =>
+            if app.loading_article {
+                let glyph = tui.kit.spinner_glyph(app.spinner_frame)
+                v.text(" ", tui.TextOptions { foreground: p.muted, background: p.bg })
+                v.text("$glyph Loading readable article...", tui.TextOptions {
+                    foreground: p.accent
+                    background: p.bg
+                    bold: true
+                })
+                if app.active_story is .Some(st) {
+                    v.text(st.target_url(), tui.TextOptions {
+                        foreground: p.muted
+                        background: p.bg
+                        italic: true
+                        cut: .Right
+                    })
+                }
+                return
+            }
+
+            let .Some(art) = app.article else {
+                v.text("No article loaded — press r to reload or o to open in browser", tui.TextOptions {
+                    foreground: p.muted
+                    background: p.bg
+                    italic: true
+                    wrap: true
+                })
+                return
+            }
+
+            let raw_lines = art.text.lines()
+            let total_lines = raw_lines.len()
+            let pct: u64 = if total_lines <= 1 {
+                100
+            } else {
+                std.num.min<u64>(100, ((app.article_scroll + 1) * 100) / total_lines)
+            }
+            let mins_left: u64 = if pct >= 100 {
+                0
+            } else {
+                std.num.max<u64>(1, (art.read_mins * (100 - pct) + 99) / 100)
+            }
+            let domain = ui_url_host(art.url)
+
+            // Hero header
+            v.text(ui_single_line(art.title), tui.TextOptions {
+                foreground: p.text
+                background: p.bg
+                bold: true
+                cut: .Right
+            })
+
+            v.rich(tui.TextOptions {
+                width: .Fill
+                height: .fixed(1)
+                background: p.bg
+                cut: .Right
+            }) { mut v =>
+                if !domain.is_empty() {
+                    v.span(domain, tui.Style { foreground: p.link, italic: true })
+                    v.span(" · ", tui.Style { foreground: p.muted })
+                }
+                v.span("${art.word_count} words", tui.Style { foreground: p.muted })
+                v.span(" · ~${art.read_mins}m read", tui.Style { foreground: p.muted })
+                v.span(" · $pct% · ~${mins_left}m left", tui.Style { foreground: p.accent, bold: true })
+                v.span(" · ${art.links.len()} links", tui.Style { foreground: p.muted })
+            }
+
+            v.rich(tui.TextOptions {
+                width: .Fill
+                height: .fixed(1)
+                background: p.bg
+                cut: .Right
+            }) { mut v =>
+                v.span("[o]", tui.Style { foreground: p.keycap_fg, bold: true })
+                v.span(" browser  ", tui.Style { foreground: p.muted })
+                v.span("[L]", tui.Style { foreground: p.keycap_fg, bold: true })
+                v.span(" links  ", tui.Style { foreground: p.muted })
+                v.span("[r]", tui.Style { foreground: p.keycap_fg, bold: true })
+                v.span(" reload", tui.Style { foreground: p.muted })
+                if !app.article_search.is_empty() {
+                    v.span("  · find: \"${ui_single_line(app.article_search)}\"", tui.Style { foreground: p.warning })
+                }
+            }
+
+            v.progress(tui.ProgressOptions {
+                foreground: p.accent
+                background: p.bg
+                track_color: p.border
+                width: .Fill
+                permille: (pct * 10).to_u16()
+            })
+
+            // Article body sliced from app.article_scroll
+            let body_h: u64 = if content_h > 4 { content_h - 4 } else { 1 }
+            let start = if app.article_scroll < total_lines {
+                app.article_scroll
+            } else if total_lines > 0 {
+                total_lines - 1
+            } else {
+                0
+            }
+
+            let rows_used: u64 = 0
+            for idx in start..total_lines {
+                if rows_used >= body_h { break }
+                let raw = ui_sanitize(raw_lines[idx])
+                let trimmed = raw.trim()
+
+                if trimmed.is_empty() {
+                    v.text(" ", tui.TextOptions { foreground: p.muted, background: p.bg })
+                    rows_used += 1
+                    continue
+                }
+
+                // Headings: # / ## / ###
+                if trimmed.starts_with("### ") || trimmed.starts_with("## ") || trimmed.starts_with("# ") {
+                    let h_text = if trimmed.starts_with("### ") {
+                        trimmed[4..].clone()
+                    } else if trimmed.starts_with("## ") {
+                        trimmed[3..].clone()
+                    } else {
+                        trimmed[2..].clone()
+                    }
+                    let is_h1 = trimmed.starts_with("# ")
+                    let wrapped: Vec<str> = []
+                    ui_wrap_paragraph(h_text, inner_w, mut wrapped)
+                    for wl in wrapped {
+                        if rows_used >= body_h { break }
+                        v.text(wl, tui.TextOptions {
+                            foreground: p.accent
+                            background: p.bg
+                            bold: true
+                            underline: is_h1
+                            cut: .Right
+                        })
+                        rows_used += 1
+                    }
+                    continue
+                }
+
+                // Blockquotes: > ...
+                if trimmed.starts_with("> ") || trimmed == ">" {
+                    let q_text = if trimmed.len() > 2 { trimmed[2..].clone() } else { "" }
+                    let q_w = if inner_w > 4 { inner_w - 2 } else { inner_w }
+                    let wrapped: Vec<str> = []
+                    ui_wrap_paragraph(q_text, q_w, mut wrapped)
+                    for wl in wrapped {
+                        if rows_used >= body_h { break }
+                        v.rich(tui.TextOptions {
+                            width: .Fill
+                            height: .fixed(1)
+                            background: p.bg
+                            cut: .Right
+                        }) { mut v =>
+                            v.span("│ ", tui.Style { foreground: p.quote, bold: true })
+                            v.span(wl, tui.Style { foreground: p.quote, italic: true })
+                        }
+                        rows_used += 1
+                    }
+                    continue
+                }
+
+                // Bullets: • ... or - ...
+                if trimmed.starts_with("• ") || trimmed.starts_with("- ") {
+                    let b_text = if trimmed.starts_with("• ") {
+                        trimmed[4..].clone()
+                    } else {
+                        trimmed[2..].clone()
+                    }
+                    let b_w = if inner_w > 4 { inner_w - 2 } else { inner_w }
+                    let wrapped: Vec<str> = []
+                    ui_wrap_paragraph(b_text, b_w, mut wrapped)
+                    for wi in 0..wrapped.len() {
+                        if rows_used >= body_h { break }
+                        v.rich(tui.TextOptions {
+                            width: .Fill
+                            height: .fixed(1)
+                            background: p.bg
+                            cut: .Right
+                        }) { mut v =>
+                            if wi == 0 {
+                                v.span("• ", tui.Style { foreground: p.accent, bold: true })
+                            } else {
+                                v.span("  ", tui.Style {})
+                            }
+                            ui_emit_inline_spans(wrapped[wi], p.text, p.bg, false, p, mut v)
+                        }
+                        rows_used += 1
+                    }
+                    continue
+                }
+
+                // Normal paragraph
+                let wrapped: Vec<str> = []
+                ui_wrap_paragraph(trimmed, inner_w, mut wrapped)
+                for wl in wrapped {
+                    if rows_used >= body_h { break }
+                    v.rich(tui.TextOptions {
+                        width: .Fill
+                        height: .fixed(1)
+                        background: p.bg
+                        cut: .Right
+                    }) { mut v =>
+                        ui_emit_inline_spans(wl, p.text, p.bg, false, p, mut v)
+                    }
+                    rows_used += 1
+                }
+            }
+        }
+    }
+}
+
+// --- Active Prompt Bar ---
+
+priv fn ui_draw_prompt_bar(app: App, p: Palette, mut v: tui.View<Msg>) {
+    let prefix = match app.prompt {
+        .LocalFilter => "/ Filter: "
+        .GlobalSearch => "S HN Search: "
+        .InViewSearch => "/ Find: "
+        .None => ""
+    }
+    v.row_keyed("prompt_bar", tui.Box {
+        width: .Fill
+        height: .fixed(1)
+        background: p.raised
+        padding: .x(1)
+        gap: 1
+        clip: true
+    }) { mut v =>
+        v.rich(tui.TextOptions {
+            width: .Fill
+            height: .fixed(1)
+            background: p.raised
+            cut: .Left
+        }) { mut v =>
+            v.span(prefix, tui.Style { foreground: p.accent, bold: true })
+            v.span(ui_single_line(app.prompt_text), tui.Style { foreground: p.text })
+            v.span("█", tui.Style { foreground: p.accent })
+        }
+        v.text("Enter apply · Esc cancel", tui.TextOptions {
+            foreground: p.muted
+            background: p.raised
+        })
+    }
+}
+
+// --- Bottom Status Bar & Toast ---
+
+priv fn ui_draw_status_bar(app: App, p: Palette, vw: u16, mut v: tui.View<Msg>) {
+    let (badge_lbl, badge_bg) = match app.status_kind {
+        .Loading => ("${tui.kit.spinner_glyph(app.spinner_frame)} [LOADING]", p.accent)
+        .Error => ("[ERROR]", p.hot)
+        .Warn => ("[WARN]", p.warning)
+        .Info => ("[INFO]", p.success)
+    }
+
+    let hints = match app.view {
+        .List => "j/k move · Enter comments · a read · v cozy · w split · / filter · S search · T theme · ? help"
+        .Comments => "j/k move · z fold · J/K root · P parent · H hot · a read · L links · Esc back"
+        .Article => "j/k scroll · o browser · L links · / find · r reload · y copy · Esc back"
+    }
+
+    v.row_keyed("status_bar", tui.Box {
+        width: .Fill
+        height: .fixed(1)
+        background: p.surface
+        padding: .x(1)
+        gap: 1
+        align: .Center
+        clip: true
+    }) { mut v =>
+        v.badge(badge_lbl, tui.Style {
+            foreground: p.chip_fg
+            background: badge_bg
+            bold: true
+        })
+
+        v.text(ui_single_line(app.status_msg), tui.TextOptions {
+            foreground: p.text
+            background: p.surface
+            cut: .Right
+        })
+
+        if vw >= 64 {
+            v.text(hints, tui.TextOptions {
+                width: .Fill
+                foreground: p.muted
+                background: p.surface
+                align: .End
+                cut: .Right
+            })
+        } else {
+            v.spacer(.Fill, .fixed(1))
+        }
+
+        if !app.toast_text.is_empty() {
+            let toast_bg = if app.toast_is_error { p.hot } else { p.success }
+            v.badge(ui_single_line(app.toast_text), tui.Style {
+                foreground: p.chip_fg
+                background: toast_bg
+                bold: true
+            })
+        }
+    }
+}
+
+// --- Overlays ---
+
+priv fn ui_draw_help_overlay(p: Palette, vw: u16, vh: u16, mut v: tui.View<Msg>) {
+    let wide = vw >= 84
+    let modal_w: u16 = if wide {
+        std.num.min<u16>(80, vw - 4)
+    } else {
+        std.num.min<u16>(56, if vw > 2 { vw - 2 } else { vw })
+    }
+    let modal_max_h: u16 = if vh > 4 { vh - 2 } else { vh }
+
+    v.overlay("overlay_help", tui.Overlay {
+        width: .fixed(modal_w)
+        height: .Hug
+        max_height: modal_max_h
+        background: p.overlay_bg
+        border: .Rounded
+        border_color: p.accent
+        padding: .xy(2, 1)
+        anchor: .Center
+        backdrop: true
+        trap_focus: true
+    }) { mut v =>
+        v.text("pincer — Keybindings", tui.TextOptions {
+            foreground: p.accent
+            background: p.overlay_bg
+            bold: true
+        })
+        v.divider(tui.DividerOptions { foreground: p.border, background: p.overlay_bg })
+
+        if wide {
+            v.row(tui.Box { width: .Fill, gap: 3, background: p.overlay_bg }) { mut v =>
+                v.col(tui.Box { width: .Fill, background: p.overlay_bg }) { mut v =>
+                    ui_help_section("List", [
+                        ("j/k", "Move selection"),
+                        ("1-8 / Tab", "Switch feed tabs"),
+                        ("Enter / a", "Comments / Article"),
+                        ("o / b", "Open story / thread"),
+                        ("s / B", "Bookmark / Saved"),
+                        ("v / w / u", "Cozy / Split / Unread"),
+                        ("/ / S", "Filter / HN Search"),
+                        ("[ / ] / r", "Prev / Next / Reload"),
+                    ], p, mut v)
+                    v.text(" ", tui.TextOptions { foreground: p.muted, background: p.overlay_bg })
+                    ui_help_section("Global", [
+                        ("T", "Theme picker"),
+                        ("m", "Paged / Infinite"),
+                        ("Y", "Copy story URL"),
+                        ("? / F1", "Toggle help"),
+                        ("q / Ctrl-C", "Quit"),
+                    ], p, mut v)
+                }
+                v.col(tui.Box { width: .Fill, background: p.overlay_bg }) { mut v =>
+                    ui_help_section("Comments", [
+                        ("j/k", "Move comment"),
+                        ("z", "Fold / unfold subtree"),
+                        ("J / K", "Next / prev root"),
+                        ("P / H", "Parent / high-score"),
+                        ("/ / n", "Find / next match"),
+                        ("L / c / y", "Links / open / copy"),
+                        ("a / r", "Article / reload"),
+                        ("Esc", "Back to list"),
+                    ], p, mut v)
+                    v.text(" ", tui.TextOptions { foreground: p.muted, background: p.overlay_bg })
+                    ui_help_section("Article", [
+                        ("j/k / Space", "Scroll / page down"),
+                        ("g / G", "Top / bottom"),
+                        ("o / L / y", "Browser / links / copy"),
+                        ("/ / n", "Find / next match"),
+                        ("r / Esc", "Reload / back"),
+                    ], p, mut v)
+                }
+            }
+        } else {
+            ui_help_section("List", [
+                ("j/k / 1-8", "Move / switch feeds"),
+                ("Enter / a / o", "Comments / Read / Browser"),
+                ("s / B / v / w", "Save / Saved / Cozy / Split"),
+                ("/ / S", "Filter / Global Search"),
+            ], p, mut v)
+            ui_help_section("Comments", [
+                ("j/k / z / J/K", "Move / Fold / Roots"),
+                ("P / H / L", "Parent / Hot / Links"),
+            ], p, mut v)
+            ui_help_section("Article", [
+                ("j/k / o / L", "Scroll / Browser / Links"),
+            ], p, mut v)
+            ui_help_section("Global", [
+                ("T / m / ? / q", "Theme / Mode / Help / Quit"),
+            ], p, mut v)
+        }
+
+        v.divider(tui.DividerOptions { foreground: p.border, background: p.overlay_bg })
+        v.text("Press ? or Esc to close", tui.TextOptions {
+            foreground: p.muted
+            background: p.overlay_bg
+            italic: true
+        })
+    }
+    v.on_backdrop_click(Msg.CloseOverlay)
+}
+
+priv fn ui_help_section(title: str, items: Vec<(str, str)>, p: Palette, mut v: tui.View<Msg>) {
+    v.text(title, tui.TextOptions {
+        foreground: p.warning
+        background: p.overlay_bg
+        bold: true
+    })
+    for it in items {
+        let (k, desc) = it
+        v.rich(tui.TextOptions {
+            width: .Fill
+            height: .fixed(1)
+            background: p.overlay_bg
+            cut: .Right
+        }) { mut v =>
+            v.span(ui_pad_right(k, 13), tui.Style { foreground: p.keycap_fg, bold: true })
+            v.span(desc, tui.Style { foreground: p.text })
+        }
+    }
+}
+
+priv fn ui_draw_theme_picker_overlay(app: App, p: Palette, vw: u16, vh: u16, mut v: tui.View<Msg>) {
+    let modal_w: u16 = std.num.min<u16>(46, if vw > 4 { vw - 2 } else { vw })
+    let modal_max_h: u16 = if vh > 4 { vh - 2 } else { vh }
+
+    v.overlay("overlay_theme", tui.Overlay {
+        width: .fixed(modal_w)
+        height: .Hug
+        max_height: modal_max_h
+        background: p.overlay_bg
+        border: .Rounded
+        border_color: p.accent
+        padding: .xy(2, 1)
+        anchor: .Center
+        backdrop: true
+        trap_focus: true
+    }) { mut v =>
+        v.text("Theme Picker", tui.TextOptions {
+            foreground: p.accent
+            background: p.overlay_bg
+            bold: true
+        })
+        v.divider(tui.DividerOptions { foreground: p.border, background: p.overlay_bg })
+
+        for i in 0..10 {
+            let tid = ALL_THEMES[i]
+            let is_sel = i == app.theme_picker_idx
+            let row_bg = if is_sel { p.selected_bg } else { p.overlay_bg }
+            let sw = Palette.for_theme(tid, app.high_contrast).swatches()
+
+            v.row_keyed("theme_$i", tui.Box {
+                width: .Fill
+                height: .fixed(1)
+                background: row_bg
+            }) { mut v =>
+                v.rich(tui.TextOptions {
+                    width: .Fill
+                    height: .fixed(1)
+                    background: row_bg
+                    cut: .Right
+                }) { mut v =>
+                    if is_sel {
+                        v.span("▶ ", tui.Style { foreground: p.selected_bar, bold: true })
+                    } else {
+                        v.span("  ", tui.Style { foreground: p.muted })
+                    }
+                    v.span(ui_pad_right(tid.display_name(), 15), tui.Style {
+                        foreground: if is_sel { p.text } else { p.muted }
+                        bold: is_sel
+                    })
+                    for s in 0..5 {
+                        v.span("██", tui.Style { foreground: sw[s] })
+                        if s < 4 {
+                            v.span(" ", tui.Style {})
+                        }
+                    }
+                }
+            }
+            v.on_click(Msg.PickTheme { idx: i })
+        }
+
+        v.divider(tui.DividerOptions { foreground: p.border, background: p.overlay_bg })
+        v.text("j/k preview · Enter apply · Esc cancel", tui.TextOptions {
+            foreground: p.muted
+            background: p.overlay_bg
+            italic: true
+        })
+    }
+    v.on_backdrop_click(Msg.CloseOverlay)
+}
+
+priv fn ui_draw_link_picker_overlay(app: App, p: Palette, vw: u16, vh: u16, mut v: tui.View<Msg>) {
+    let modal_w: u16 = std.num.min<u16>(76, if vw > 4 { vw - 4 } else { vw })
+    let modal_max_h: u16 = if vh > 4 { vh - 2 } else { vh }
+    let max_rows: u64 = if modal_max_h > 8 { (modal_max_h - 6).to_u64() } else { 4 }
+
+    v.overlay("overlay_links", tui.Overlay {
+        width: .fixed(modal_w)
+        height: .Hug
+        max_height: modal_max_h
+        background: p.overlay_bg
+        border: .Rounded
+        border_color: p.accent
+        padding: .xy(2, 1)
+        anchor: .Center
+        backdrop: true
+        trap_focus: true
+    }) { mut v =>
+        v.text("Links (${app.picker_links.len()})", tui.TextOptions {
+            foreground: p.accent
+            background: p.overlay_bg
+            bold: true
+        })
+        v.divider(tui.DividerOptions { foreground: p.border, background: p.overlay_bg })
+
+        if app.picker_links.is_empty() {
+            v.text("No links available", tui.TextOptions {
+                foreground: p.muted
+                background: p.overlay_bg
+                italic: true
+            })
+        } else {
+            let start: u64 = if app.picker_idx >= max_rows { app.picker_idx - max_rows + 1 } else { 0 }
+            let end = std.num.min<u64>(app.picker_links.len(), start + max_rows)
+
+            for i in start..end {
+                let link = app.picker_links[i]
+                let is_sel = i == app.picker_idx
+                let row_bg = if is_sel { p.selected_bg } else { p.overlay_bg }
+
+                v.row_keyed("link_$i", tui.Box {
+                    width: .Fill
+                    height: .fixed(1)
+                    background: row_bg
+                }) { mut v =>
+                    v.rich(tui.TextOptions {
+                        width: .Fill
+                        height: .fixed(1)
+                        background: row_bg
+                        cut: .Right
+                    }) { mut v =>
+                        if is_sel {
+                            v.span("▶ ", tui.Style { foreground: p.selected_bar, bold: true })
+                        } else {
+                            v.span("  ", tui.Style { foreground: p.muted })
+                        }
+                        v.span("${i + 1}. ", tui.Style { foreground: p.keycap_fg, bold: true })
+                        if !link.label.is_empty() && link.label != link.url {
+                            v.span("${ui_single_line(link.label)} — ", tui.Style {
+                                foreground: p.text
+                                bold: is_sel
+                            })
+                        }
+                        v.span(ui_single_line(link.url), tui.Style { foreground: p.link })
+                    }
+                }
+                v.on_click(Msg.PickLink { idx: i })
+            }
+        }
+
+        v.divider(tui.DividerOptions { foreground: p.border, background: p.overlay_bg })
+        v.text("Enter/o open · a read in-app · y copy · Esc close", tui.TextOptions {
+            foreground: p.muted
+            background: p.overlay_bg
+            italic: true
+        })
+    }
+    v.on_backdrop_click(Msg.CloseOverlay)
+}
+
+// --- Private Text, Rich-Span & Layout Helpers (prefixed with ui_) ---
+
+priv fn ui_badge_color(p: Palette, badge: str) -> ui.tokens.PackedColor {
+    if badge == "[PDF]" {
+        p.hot
+    } else if badge == "[VID]" {
+        p.saved
+    } else {
+        p.link
+    }
+}
+
+priv fn ui_sanitize(s: str) -> str {
+    if terminal.has_term_hazard(s) {
+        terminal.sanitize(s)
+    } else {
+        s.clone()
+    }
+}
+
+priv fn ui_single_line(s: str) -> str {
+    let clean = ui_sanitize(s)
+    let out = std.text.with_capacity(clean.len())
+    for c in clean.chars() {
+        if c == 10 || c == 13 || c == 9 {
+            out.push(" ")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn ui_pad_left_i64(n: i64, width: u64) -> str {
+    let s = "$n"
+    if s.len() >= width { return s }
+    let out = std.text.with_capacity(width)
+    for _i in 0..(width - s.len()) {
+        out.push(" ")
+    }
+    out.push(s)
+    out
+}
+
+priv fn ui_pad_right(s: str, width: u64) -> str {
+    let w = ui.tokens.str_width_with(s, .Unicode)
+    if w >= width { return s.clone() }
+    let out = std.text.with_capacity(s.len() + (width - w))
+    out.push(s)
+    for _i in 0..(width - w) {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn ui_url_host(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    match try std.url.parse(raw) {
+        .Ok(u) => {
+            if u.host.starts_with("www.") {
+                u.host[4..].clone()
+            } else {
+                u.host.clone()
+            }
+        }
+        .Err(_) => ""
+    }
+}
+
+priv fn ui_wrap_paragraph(s: str, max_cols: u64, mut out: Vec<str>) {
+    let width = if max_cols == 0 { 1 } else { max_cols }
+    if s.is_empty() {
+        out.push("")
+        return
+    }
+    let n = s.len()
+    let pos: u64 = 0
+    while pos < n {
+        let lb = ui.tokens.wrap_break(s, pos, n, width)
+        out.push(s[pos..lb.end].clone())
+        if lb.next <= pos { break }
+        pos = lb.next
+    }
+}
+
+priv fn ui_emit_inline_spans(
+    line: str,
+    base_fg: ui.tokens.PackedColor,
+    base_bg: ui.tokens.PackedColor,
+    base_italic: bool,
+    p: Palette,
+    mut v: tui.View<Msg>,
+) {
+    let n = line.len()
+    let pos: u64 = 0
+    while pos < n {
+        let open_opt = try { line.find_from("`", pos)? } catch { NotFound { .. } => n }
+        if open_opt >= n {
+            v.span(line[pos..n].clone(), tui.Style {
+                foreground: base_fg
+                background: base_bg
+                italic: base_italic
+            })
+            break
+        }
+        let close_opt = if open_opt + 1 < n {
+            try { line.find_from("`", open_opt + 1)? } catch { NotFound { .. } => n }
+        } else {
+            n
+        }
+        if close_opt >= n {
+            v.span(line[pos..n].clone(), tui.Style {
+                foreground: base_fg
+                background: base_bg
+                italic: base_italic
+            })
+            break
+        }
+        if open_opt > pos {
+            v.span(line[pos..open_opt].clone(), tui.Style {
+                foreground: base_fg
+                background: base_bg
+                italic: base_italic
+            })
+        }
+        if close_opt > open_opt + 1 {
+            v.span(line[(open_opt + 1)..close_opt].clone(), tui.Style {
+                foreground: p.code_fg
+                background: p.code_bg
+            })
+        }
+        pos = close_opt + 1
+    }
+}

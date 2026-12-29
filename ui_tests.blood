@@ -1,0 +1,432 @@
+namespace pincer
+
+priv fn ui_test_sample_stories() -> Vec<Story> {
+    [
+        Story {
+            short_id: "s1"
+            title: "Writing a Fast Terminal Renderer in Blood"
+            url: "https://example.org/papers/blood-tui.pdf"
+            score: 142
+            comment_count: 42
+            tags: ["systems", "compilers"]
+            submitter_user: "alice"
+            comments_url: "https://lobste.rs/s/s1"
+            description_plain: "Deep dive into whole-cell layout and zero-alloc rasterization."
+            feed: .Hottest
+        },
+        Story {
+            short_id: "s2"
+            title: "Show HN: Pincer Hacker News Reader"
+            url: "https://news.ycombinator.com/item?id=2"
+            score: 64
+            comment_count: 19
+            tags: ["tui", "rust"]
+            submitter_user: "bob"
+            comments_url: "https://news.ycombinator.com/item?id=2"
+            description_plain: "A crisp terminal reader."
+            feed: .HnShow
+        },
+        Story {
+            short_id: "s3"
+            title: "Kernel Video Talk"
+            url: "https://youtube.com/watch?v=abc123"
+            score: 12
+            comment_count: 3
+            tags: ["linux"]
+            submitter_user: "carol"
+            comments_url: "https://lobste.rs/s/s3"
+            description_plain: ""
+            feed: .Newest
+        },
+    ]
+}
+
+priv fn ui_test_make_app() -> App {
+    let state = App.new(UserConfig {}, PersistedState {})
+    state.stories = ui_test_sample_stories()
+    state.mark_read(state.stories[1].key())
+    state.bookmarks = [state.stories[0].clone()]
+    state.status_msg = "Lobsters Hot — 3 stories (p.1)"
+    state
+}
+
+test "ui list view compact renders brand tabs stories pdf read and saved cues" {
+    let state = ui_test_make_app()
+    state.density = .Compact
+    let ta = tui.TestApp.new<Msg>(110, 24)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains(">< pincer")
+    assert ta.contains("1:All")
+    assert ta.contains("2:Hot")
+    assert ta.contains("8:RSS")
+    assert ta.contains("B:Saved")
+    assert ta.contains("COMPACT")
+    assert ta.contains("Writing a Fast Terminal Renderer in Blood")
+    assert ta.contains("142")
+    assert ta.contains("example.org")
+    assert ta.contains("[PDF]")
+    assert ta.contains("[VID]")
+    assert ta.contains("★")
+    assert ta.contains("✓")
+    assert ta.contains("42")
+    assert ta.contains("[INFO]")
+
+    let issues = tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid)
+    assert issues.is_empty()
+}
+
+test "ui list view cozy renders heat bars tags submitter and markers" {
+    let state = ui_test_make_app()
+    state.density = .Cozy
+    let ta = tui.TestApp.new<Msg>(110, 24)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains("COZY")
+    assert ta.contains("▁▄▇")
+    assert ta.contains("#systems")
+    assert ta.contains("#compilers")
+    assert ta.contains("@alice")
+    assert ta.contains("★")
+    assert ta.contains("✓")
+    assert ta.contains("[PDF]")
+
+    let issues = tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid)
+    assert issues.is_empty()
+}
+
+test "ui split pane renders story list and preview panel side by side" {
+    let state = ui_test_make_app()
+    state.split_pane = true
+    state.preview_story_key = state.stories[0].key()
+    state.preview_comments = [
+        Comment {
+            short_id: "pc1"
+            comment_plain: "Preview insight about frame diffs."
+            score: 18
+            depth: 0
+            commenting_user: "dave"
+        },
+    ]
+
+    let ta = tui.TestApp.new<Msg>(120, 36)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains("SPLIT")
+    assert ta.contains("Writing a Fast Terminal Renderer in Blood")
+    assert ta.contains("Deep dive into whole-cell layout")
+    assert ta.contains("Preview Comments (1)")
+    assert ta.contains("@dave")
+    assert ta.contains("Preview insight about frame diffs.")
+
+    let issues = tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid)
+    assert issues.is_empty()
+}
+
+test "ui comments view renders rails op badge rich text and collapsed pill" {
+    let state = ui_test_make_app()
+    state.view = .Comments
+    state.active_story = .Some(state.stories[0].clone())
+    state.comments = [
+        Comment {
+            short_id: "c1"
+            comment_plain: "Thanks everyone!\n> Quoted thought\nUse `tui.View` for layout."
+            score: 55
+            depth: 0
+            commenting_user: "alice"
+        },
+        Comment {
+            short_id: "c2"
+            comment_plain: "Nested reply that will be folded."
+            score: 9
+            depth: 1
+            commenting_user: "bob"
+        },
+        Comment {
+            short_id: "c3"
+            comment_plain: "Hidden child under c2."
+            score: 2
+            depth: 2
+            commenting_user: "carol"
+        },
+    ]
+    state.folded_comments.insert("c2")
+    state.comment_selected = 0
+
+    let ta = tui.TestApp.new<Msg>(100, 28)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains("alice")
+    assert ta.contains("OP")
+    assert ta.contains("Thanks everyone!")
+    assert ta.contains("Quoted thought")
+    assert ta.contains("tui.View")
+    assert ta.contains("│")
+    assert ta.contains("└─")
+    assert ta.contains("[collapsed]")
+    assert ta.contains("+1 replies")
+    assert !ta.contains("Hidden child under c2.")
+
+    let issues = tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid)
+    assert issues.is_empty()
+}
+
+test "ui article view renders centered hero metadata headings quotes and progress" {
+    let state = ui_test_make_app()
+    state.view = .Article
+    state.active_story = .Some(state.stories[0].clone())
+    state.article = .Some(ArticleText {
+        title: "Zero-Alloc TUI Rendering"
+        url: "https://www.example.org/article/tui"
+        text: "# Architecture\n\n> Layout runs in integer cells.\n\n• Fast diffs\n\nParagraph with `PackedColor` values."
+        links: [
+            ArticleLink { url: "https://example.org/ref1", label: "Reference 1" },
+        ]
+        word_count: 620
+        read_mins: 3
+    })
+    state.article_scroll = 0
+
+    let ta = tui.TestApp.new<Msg>(110, 28)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains("Zero-Alloc TUI Rendering")
+    assert ta.contains("example.org")
+    assert ta.contains("620 words")
+    assert ta.contains("~3m read")
+    assert ta.contains("1 links")
+    assert ta.contains("browser")
+    assert ta.contains("Architecture")
+    assert ta.contains("Layout runs in integer cells.")
+    assert ta.contains("Fast diffs")
+    assert ta.contains("PackedColor")
+
+    let issues = tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid)
+    assert issues.is_empty()
+}
+
+test "ui overlays render help theme picker and link picker" {
+    // Help overlay (wide)
+    let state = ui_test_make_app()
+    state.overlay = .Help
+    let ta = tui.TestApp.new<Msg>(100, 32)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains("Keybindings")
+    assert ta.contains("List")
+    assert ta.contains("Comments")
+    assert ta.contains("Article")
+    assert ta.contains("Global")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    // Theme picker overlay
+    state.overlay = .ThemePicker
+    state.theme_picker_idx = 2
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains("Theme Picker")
+    assert ta.contains("Catppuccin")
+    assert ta.contains("Tokyo Night")
+    assert ta.contains("Gruvbox")
+    assert ta.contains("Rose Pine")
+    assert ta.contains("ANSI 16")
+    assert ta.contains("██")
+    assert ta.contains("j/k preview")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    // Link picker overlay
+    state.overlay = .LinkPicker
+    state.picker_links = [
+        ArticleLink { url: "https://lobste.rs", label: "Lobsters" },
+        ArticleLink { url: "https://news.ycombinator.com", label: "Hacker News" },
+    ]
+    state.picker_idx = 1
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains("Links (2)")
+    assert ta.contains("https://lobste.rs")
+    assert ta.contains("https://news.ycombinator.com")
+    assert ta.contains("Enter/o open")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+}
+
+test "ui prompt bar toast and loading states render cleanly" {
+    let state = ui_test_make_app()
+    state.prompt = .LocalFilter
+    state.prompt_text = "blood"
+    state.toast_text = "★ Saved"
+    state.status_kind = .Warn
+    state.status_msg = "Filtered view"
+
+    let ta = tui.TestApp.new<Msg>(100, 24)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains("/ Filter: ")
+    assert ta.contains("blood")
+    assert ta.contains("Enter apply")
+    assert ta.contains("★ Saved")
+    assert ta.contains("[WARN]")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    // Loading skeleton when stories are empty
+    state.prompt = .None
+    state.stories = []
+    state.loading_stories = true
+    state.spinner_frame = 3
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains("Loading Lobsters Hot...")
+    assert ta.contains(tui.kit.spinner_glyph(3))
+}
+
+test "ui clicking tab and story routes expected messages" {
+    let state = ui_test_make_app()
+    state.density = .Compact
+    let ta = tui.TestApp.new<Msg>(110, 24)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    // Row 1 is the tab bar. Find column of "4:HN" and click it.
+    let tab_row = ta.row(1)
+    let hn_col_opt = try { tab_row.find("4:HN")? } catch { NotFound { .. } => 999 }
+    assert hn_col_opt < 110
+    let tab_hit = ta.click(hn_col_opt.to_u16() + 1, 1)
+    let .Some(tab_mi) = tab_hit else { assert false; return }
+    let tab_msg = ta.rt.view.msgs[tab_mi.to_u64()]
+    assert tab_msg is .SelectTab { idx: 3 }
+
+    // Find column of "B:Saved" and click it.
+    let saved_col_opt = try { tab_row.find("B:Saved")? } catch { NotFound { .. } => 999 }
+    assert saved_col_opt < 110
+    let saved_hit = ta.click(saved_col_opt.to_u16() + 1, 1)
+    let .Some(saved_mi) = saved_hit else { assert false; return }
+    assert ta.rt.view.msgs[saved_mi.to_u64()] is .ToggleBookmarks
+
+    // Row 2 is story 0, Row 3 is story 1. Click story 1.
+    let story_hit = ta.click(20, 3)
+    let .Some(story_mi) = story_hit else { assert false; return }
+    assert ta.rt.view.msgs[story_mi.to_u64()] is .ClickStory { idx: 1 }
+
+    // Clicking backdrop on Help overlay routes CloseOverlay.
+    state.overlay = .Help
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    let bd_hit = ta.click(0, 0)
+    let .Some(bd_mi) = bd_hit else { assert false; return }
+    assert ta.rt.view.msgs[bd_mi.to_u64()] is .CloseOverlay
+}
+
+test "ui all 10 themes and high contrast pass frame audit" {
+    let state = ui_test_make_app()
+    state.density = .Cozy
+    let ta = tui.TestApp.new<Msg>(100, 26)
+
+    for i in 0..10 {
+        state.theme = ALL_THEMES[i]
+        state.high_contrast = false
+        let _ = ta.draw { mut v => draw_app(state, mut v) }
+        assert ta.contains(ALL_THEMES[i].display_name())
+        assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+    }
+
+    // High-contrast RGB and ANSI
+    state.theme = .Dark
+    state.high_contrast = true
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    state.theme = .Ansi
+    state.high_contrast = true
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+}
+
+test "ui narrow viewport 80x24 and scroll windowing" {
+    let state = App.new(UserConfig {}, PersistedState {})
+    let many: Vec<Story> = []
+    for i in 0..50 {
+        many.push(Story {
+            short_id: "id_$i"
+            title: "Story number $i in feed"
+            url: "https://example.org/p/$i"
+            score: (i * 5).to_i64()
+            comment_count: i.to_i64()
+            submitter_user: "user$i"
+            feed: .Hottest
+        })
+    }
+    state.stories = many
+    state.selected = 35
+    state.list_scroll = 30
+    state.split_pane = true // Should not split at width 80 (< 100)
+
+    let ta = tui.TestApp.new<Msg>(80, 24)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains("Story number 35 in feed")
+    assert !ta.contains("Story number 0 in feed")
+    assert ta.contains("1:All")
+    assert ta.contains("B:Saved")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    // Narrow 1-column Help overlay
+    state.overlay = .Help
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert ta.contains("pincer — Keybindings")
+    assert ta.contains("Global")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+}
+
+test "ui empty states and overlay row clicks" {
+    let state = App.new(UserConfig {}, PersistedState {})
+    state.feed = .Rss
+    let ta = tui.TestApp.new<Msg>(96, 24)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert ta.contains("No RSS feeds configured")
+
+    state.list_source = .Bookmarks
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert ta.contains("No saved stories yet")
+
+    // Clicking a theme row inside ThemePicker emits PickTheme
+    state.overlay = .ThemePicker
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    let target_row: u16 = 0
+    let target_col: u16 = 0
+    let found_theme = false
+    for r in 0..24 {
+        let line = ta.row(r)
+        let col_opt = try { line.find("Nord")? } catch { NotFound { .. } => 999 }
+        if col_opt < 96 {
+            target_row = r.to_u16()
+            target_col = col_opt.to_u16() + 1
+            found_theme = true
+            break
+        }
+    }
+    assert found_theme
+    let th_hit = ta.click(target_col, target_row)
+    let .Some(th_mi) = th_hit else { assert false; return }
+    assert ta.rt.view.msgs[th_mi.to_u64()] is .PickTheme { idx: 6 }
+
+    // Clicking a link row inside LinkPicker emits PickLink
+    state.overlay = .LinkPicker
+    state.picker_links = [
+        ArticleLink { url: "https://lobste.rs/a", label: "First" },
+        ArticleLink { url: "https://lobste.rs/b", label: "Second" },
+    ]
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    let found_link = false
+    for r in 0..24 {
+        let line = ta.row(r)
+        let col_opt = try { line.find("https://lobste.rs/b")? } catch { NotFound { .. } => 999 }
+        if col_opt < 96 {
+            target_row = r.to_u16()
+            target_col = col_opt.to_u16() + 2
+            found_link = true
+            break
+        }
+    }
+    assert found_link
+    let lk_hit = ta.click(target_col, target_row)
+    let .Some(lk_mi) = lk_hit else { assert false; return }
+    assert ta.rt.view.msgs[lk_mi.to_u64()] is .PickLink { idx: 1 }
+}
