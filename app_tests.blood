@@ -1,0 +1,642 @@
+namespace pincer
+
+priv fn app_test_story(id: str, title: str, url: str, feed: Feed, tags: Vec<str>, user: str) -> Story {
+    Story {
+        short_id: id.clone()
+        title: title.clone()
+        url: url.clone()
+        score: 42
+        comment_count: 10
+        tags: tags.clone()
+        submitter_user: user.clone()
+        comments_url: "https://lobste.rs/s/$id"
+        feed: feed
+    }
+}
+
+priv fn app_test_stories(feed: Feed) -> Vec<Story> {
+    [
+        app_test_story("s1", "Blood Language Overview", "https://blood.dev/intro", feed, ["compilers", "lang"], "alice"),
+        app_test_story("s2", "Rust Async Patterns", "https://example.org/rust", feed, ["rust", "systems"], "bob"),
+        app_test_story("s3", "Terminal UI Design", "https://tui.sh/guide", feed, ["ui", "cli"], "carol"),
+    ]
+}
+
+priv fn app_test_comments() -> Vec<Comment> {
+    [
+        Comment { short_id: "c0", comment_plain: "Root comment A with https://example.com/a", score: 2, depth: 0, commenting_user: "alice" },
+        Comment { short_id: "c1", comment_plain: "Child A1", score: 7, depth: 1, commenting_user: "bob" },
+        Comment { short_id: "c2", comment_plain: "Grandchild A1a", score: 1, depth: 2, commenting_user: "carol" },
+        Comment { short_id: "c3", comment_plain: "Root comment B", score: 10, depth: 0, commenting_user: "dave" },
+        Comment { short_id: "c4", comment_plain: "Child B1 mentioning rust", score: 3, depth: 1, commenting_user: "eve" },
+    ]
+}
+
+priv fn app_test_make_app() -> App {
+    App.new(UserConfig {}, PersistedState {})
+}
+
+test "initial load emits FetchStories and respects config overrides" {
+    let cfg = UserConfig {
+        theme: "pincer"
+        default_feed: "hn"
+        density: "cozy"
+        split_pane: true
+        high_contrast: true
+    }
+    let app = App.new(cfg, PersistedState {})
+    assert app.theme == .Pincer
+    assert app.feed == .HnTop
+    assert app.density == .Cozy
+    assert app.split_pane == true
+    assert app.high_contrast == true
+
+    let effects = app.start_initial_load()
+    assert effects.len() == 1
+    assert app.loading_stories == true
+    match effects[0] {
+        .FetchStories { req_id, feed, page, append, .. } => {
+            assert req_id == app.stories_req_id
+            assert feed == .HnTop
+            assert page == 1
+            assert append == false
+        }
+        _ => assert false
+    }
+}
+
+test "StoriesLoaded populates stories ignores stale req_id and deduplicates infinite append" {
+    let app = app_test_make_app()
+    let fx1 = app.start_initial_load()
+    let req1 = app.stories_req_id
+    assert fx1.len() == 1
+
+    // Stale req_id is ignored
+    let stale_fx = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: req1 + 99
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+    assert stale_fx.len() == 0
+    assert app.stories.len() == 0
+    assert app.loading_stories == true
+
+    // Matching req_id populates stories
+    let ok_fx = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: req1
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+    assert ok_fx.len() == 0
+    assert app.loading_stories == false
+    assert app.stories.len() == 3
+
+    // Switch to Infinite mode via 'm' and request next page via ']'
+    let m_fx = app.handle_key(109, 0)
+    assert app.nav_mode == .Infinite
+    assert m_fx.len() == 1
+
+    let next_fx = app.handle_key(93, 0)
+    assert next_fx.len() == 1
+    let req2 = app.stories_req_id
+    match next_fx[0] {
+        .FetchStories { page, append, .. } => {
+            assert page == 2
+            assert append == true
+        }
+        _ => assert false
+    }
+
+    // Append with one duplicate ("s2") and one new ("s4")
+    let page2: Vec<Story> = [
+        app_test_story("s2", "Duplicate", "https://example.org/rust", .Hottest, ["rust"], "bob"),
+        app_test_story("s4", "Page 2 Story", "https://example.org/p2", .Hottest, ["news"], "dan"),
+    ]
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: req2
+        feed: .Hottest
+        page: 2
+        append: true
+        stories: page2
+    })
+    assert app.stories.len() == 4
+    assert app.stories[3].short_id == "s4"
+}
+
+test "tab switching 1-8 and Tab uses cache to avoid redundant fetch" {
+    let app = app_test_make_app()
+    let _ = app.start_initial_load()
+    let req1 = app.stories_req_id
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: req1
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+
+    // Press '4' -> HnTop (not cached -> emits FetchStories)
+    let fx_hn = app.handle_key(52, 0)
+    assert app.feed == .HnTop
+    assert fx_hn.len() == 1
+    let req_hn = app.stories_req_id
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: req_hn
+        feed: .HnTop
+        page: 1
+        append: false
+        stories: app_test_stories(.HnTop)
+    })
+
+    // Press '2' -> Hottest (cached! should NOT emit FetchStories)
+    let fx_cached = app.handle_key(50, 0)
+    assert app.feed == .Hottest
+    assert fx_cached.len() == 0
+    assert app.loading_stories == false
+    assert app.stories.len() == 3
+
+    // Press Tab -> Newest (tab index 2, uncached)
+    let fx_tab = app.handle_key(terminal.KEY_TAB, 0)
+    assert app.feed == .Newest
+    assert fx_tab.len() == 1
+
+    // Shift+Tab -> back to Hottest (cached!)
+    let fx_stab = app.handle_key(terminal.KEY_TAB, terminal.MOD_SHIFT)
+    assert app.feed == .Hottest
+    assert fx_stab.len() == 0
+}
+
+test "navigation local filter hide-read and bookmarks" {
+    let app = app_test_make_app()
+    let _ = app.start_initial_load()
+    let req = app.stories_req_id
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: req
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+
+    // j / k / G / g
+    assert app.selected == 0
+    let _ = app.handle_key(106, 0) // j
+    assert app.selected == 1
+    let _ = app.handle_key(71, 0) // G
+    assert app.selected == 2
+    let _ = app.handle_key(107, 0) // k
+    assert app.selected == 1
+    let _ = app.handle_key(103, 0) // g
+    assert app.selected == 0
+
+    // Local filter '/' -> "#rust" + Enter
+    let _ = app.handle_key(47, 0)
+    assert app.prompt == .LocalFilter
+    let _ = app.handle_key(35, 0)  // '#'
+    let _ = app.handle_key(114, 0) // 'r'
+    let _ = app.handle_key(117, 0) // 'u'
+    let _ = app.handle_key(115, 0) // 's'
+    let _ = app.handle_key(116, 0) // 't'
+    let _ = app.handle_key(terminal.KEY_ENTER, 0)
+    assert app.prompt == .None
+    assert app.local_filter == "#rust"
+    assert app.visible_stories().len() == 1
+    assert app.visible_stories()[0].short_id == "s2"
+
+    // Bookmark the filtered story via 's'
+    let s_fx = app.handle_key(115, 0)
+    assert s_fx.len() == 1
+    assert app.bookmarks.len() == 1
+    assert app.is_bookmarked("lobsters:s2")
+
+    // Esc clears local filter first (does not quit)
+    let _ = app.handle_key(terminal.KEY_ESCAPE, 0)
+    assert app.local_filter == ""
+    assert app.quit == false
+    assert app.visible_stories().len() == 3
+
+    // Mark s1 read and toggle hide_read via 'u'
+    app.mark_read("lobsters:s1")
+    let u_fx = app.handle_key(117, 0)
+    assert u_fx.len() == 1
+    assert app.hide_read == true
+    assert app.visible_stories().len() == 2
+
+    // Toggle Bookmarks view via 'B' (hide_read does not hide bookmarks)
+    app.mark_read("lobsters:s2")
+    let _ = app.handle_key(66, 0)
+    assert app.list_source == .Bookmarks
+    assert app.visible_stories().len() == 1
+    assert app.visible_stories()[0].short_id == "s2"
+
+    // Esc leaves Bookmarks back to Feed
+    let _ = app.handle_key(terminal.KEY_ESCAPE, 0)
+    assert app.list_source == .Feed
+    assert app.quit == false
+}
+
+test "cozy toggle v and split-pane w emits preview fetch" {
+    let app = app_test_make_app()
+    let _ = app.start_initial_load()
+    let req = app.stories_req_id
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: req
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+
+    // Toggle density 'v'
+    assert app.density == .Compact
+    let v_fx = app.handle_key(118, 0)
+    assert app.density == .Cozy
+    assert v_fx.len() == 1
+
+    // Toggle split-pane 'w' -> SaveState + FetchDetail(preview: true)
+    assert app.split_pane == false
+    let w_fx = app.handle_key(119, 0)
+    assert app.split_pane == true
+    assert app.preview_loading == true
+    assert w_fx.len() == 2
+    match w_fx[1] {
+        .FetchDetail { req_id, story_key, preview, .. } => {
+            assert req_id == app.preview_req_id
+            assert story_key == "lobsters:s1"
+            assert preview == true
+        }
+        _ => assert false
+    }
+
+    // Deliver preview detail
+    let _ = app.apply_msg(move Msg.DetailLoaded {
+        req_id: app.preview_req_id
+        story_key: "lobsters:s1"
+        preview: true
+        detail: StoryDetail { title: "Blood", comments: app_test_comments() }
+    })
+    assert app.preview_loading == false
+    assert app.preview_comments.len() == 5
+}
+
+test "theme picker live preview Esc revert and Enter commit" {
+    let app = app_test_make_app()
+    assert app.theme == .Dark
+
+    // Open ThemePicker via 'T'
+    let _ = app.handle_key(84, 0)
+    assert app.overlay == .ThemePicker
+    assert app.theme_before_picker == .Dark
+
+    // Cycle down twice -> Pincer -> Catppuccin (live preview!)
+    let _ = app.handle_key(106, 0)
+    assert app.theme == .Pincer
+    let _ = app.handle_key(106, 0)
+    assert app.theme == .Catppuccin
+
+    // Esc reverts to Dark
+    let esc_fx = app.handle_key(terminal.KEY_ESCAPE, 0)
+    assert esc_fx.len() == 0
+    assert app.overlay == .None
+    assert app.theme == .Dark
+
+    // Re-open, cycle down once -> Pincer, press Enter -> commits + saves
+    let _ = app.handle_key(84, 0)
+    let _ = app.handle_key(106, 0)
+    assert app.theme == .Pincer
+    let ok_fx = app.handle_key(terminal.KEY_ENTER, 0)
+    assert app.overlay == .None
+    assert app.theme == .Pincer
+    assert ok_fx.len() == 1
+    match ok_fx[0] {
+        .SaveState { snapshot } => assert snapshot.theme == .Pincer
+        _ => assert false
+    }
+}
+
+test "comments view folding root jumps parent jump high-score jump and link picker" {
+    let app = app_test_make_app()
+    let _ = app.start_initial_load()
+    let req = app.stories_req_id
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: req
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+
+    // Enter opens comments
+    let enter_fx = app.handle_key(terminal.KEY_ENTER, 0)
+    assert app.view == .Comments
+    assert app.is_read("lobsters:s1")
+    assert enter_fx.len() == 2
+
+    let _ = app.apply_msg(move Msg.DetailLoaded {
+        req_id: app.detail_req_id
+        story_key: "lobsters:s1"
+        preview: false
+        detail: StoryDetail { title: "Blood", comments: app_test_comments() }
+    })
+    assert app.comments.len() == 5
+    assert app.visible_comment_indices().len() == 5
+    assert app.folded_descendant_count(0) == 2
+
+    // Fold root comment c0 via 'z' -> hides c1 and c2
+    let _ = app.handle_key(122, 0)
+    let vis_folded = app.visible_comment_indices()
+    assert vis_folded.len() == 3
+    assert vis_folded[0] == 0
+    assert vis_folded[1] == 3
+    assert vis_folded[2] == 4
+
+    // Unfold via 'z'
+    let _ = app.handle_key(122, 0)
+    assert app.visible_comment_indices().len() == 5
+
+    // Jump to next root comment via 'J' -> index 3 (c3)
+    let _ = app.handle_key(74, 0)
+    assert app.comment_selected == 3
+
+    // Jump back to prev root comment via 'K' -> index 0 (c0)
+    let _ = app.handle_key(75, 0)
+    assert app.comment_selected == 0
+
+    // Move to grandchild c2 (index 2), then 'P' jumps to parent c1 (index 1), then c0 (index 0)
+    let _ = app.handle_key(106, 0)
+    let _ = app.handle_key(106, 0)
+    assert app.comment_selected == 2
+    let _ = app.handle_key(80, 0)
+    assert app.comment_selected == 1
+    let _ = app.handle_key(80, 0)
+    assert app.comment_selected == 0
+
+    // 'H' jumps to next high-score comment (score >= 5): c1 (score 7), then c3 (score 10)
+    let _ = app.handle_key(72, 0)
+    assert app.comment_selected == 1
+    let _ = app.handle_key(72, 0)
+    assert app.comment_selected == 3
+
+    // Go back to c0 and open LinkPicker via 'L'
+    let _ = app.handle_key(103, 0)
+    let _ = app.handle_key(76, 0)
+    assert app.overlay == .LinkPicker
+    assert app.picker_links.len() == 1
+    assert app.picker_links[0].url == "https://example.com/a"
+}
+
+test "article view scrolling reload and Esc back to list" {
+    let app = app_test_make_app()
+    let _ = app.start_initial_load()
+    let req = app.stories_req_id
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: req
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+
+    // Press 'a' to open article
+    let a_fx = app.handle_key(97, 0)
+    assert app.view == .Article
+    assert app.loading_article == true
+    assert a_fx.len() == 2
+
+    let _ = app.apply_msg(move Msg.ArticleLoaded {
+        req_id: app.article_req_id
+        story_key: "lobsters:s1"
+        article: ArticleText {
+            title: "Blood Language Overview"
+            url: "https://blood.dev/intro"
+            text: "Line 0\nLine 1\nLine 2\nLine 3\nLine 4"
+            links: [ArticleLink { url: "https://blood.dev/docs", label: "Docs" }]
+            word_count: 10
+            read_mins: 1
+        }
+    })
+    assert app.loading_article == false
+    assert app.article_scroll == 0
+
+    // Scroll down/up/end/start and mouse wheel
+    let _ = app.handle_key(106, 0)
+    assert app.article_scroll == 1
+    let _ = app.handle_key(71, 0)
+    assert app.article_scroll == 4
+    let _ = app.handle_key(103, 0)
+    assert app.article_scroll == 0
+    let _ = app.handle_scroll(true, false)
+    assert app.article_scroll == 3
+
+    // Reload 'r' bypasses article_cache and emits FetchArticle
+    let r_fx = app.handle_key(114, 0)
+    assert app.loading_article == true
+    assert r_fx.len() == 2
+    match r_fx[1] {
+        .FetchArticle { url, .. } => assert url == "https://blood.dev/intro"
+        _ => assert false
+    }
+
+    // Esc returns to List view
+    let _ = app.handle_key(terminal.KEY_ESCAPE, 0)
+    assert app.view == .List
+    assert app.quit == false
+}
+
+test "tick decrements toast and increments spinner" {
+    let app = app_test_make_app()
+    let _ = app.apply_msg(move Msg.ActionToast { text: "Copied!", is_error: false })
+    assert app.toast_text == "Copied!"
+    assert app.toast_ticks == 30
+    for _ in 0..30 {
+        let _ = app.apply_msg(move Msg.Tick)
+    }
+    assert app.spinner_frame == 30
+    assert app.toast_ticks == 0
+    assert app.toast_text == ""
+}
+
+test "global search prompt backspace utf8 and refresh" {
+    let app = app_test_make_app()
+    let _ = app.handle_key(83, 0) // 'S'
+    assert app.prompt == .GlobalSearch
+    let _ = app.handle_key(103, 0)   // 'g'
+    let _ = app.handle_key(111, 0)   // 'o'
+    let _ = app.handle_key(0x00E9, 0) // 'é' (2-byte UTF-8)
+    assert app.prompt_text == "goé"
+    let _ = app.handle_key(terminal.KEY_BACKSPACE, 0)
+    assert app.prompt_text == "go"
+
+    let fx = app.handle_key(terminal.KEY_ENTER, 0)
+    assert app.prompt == .None
+    assert app.loading_search == true
+    assert fx.len() == 1
+    match fx[0] {
+        .SearchAlgolia { req_id, query } => {
+            assert req_id == app.search_req_id
+            assert query == "go"
+        }
+        _ => assert false
+    }
+
+    let _ = app.apply_msg(move Msg.SearchLoaded {
+        req_id: app.search_req_id
+        query: "go"
+        stories: app_test_stories(.HnTop)
+    })
+    assert app.loading_search == false
+    assert app.list_source == .GlobalSearch
+    assert app.visible_stories().len() == 3
+
+    // 'r' re-runs search when in GlobalSearch
+    let r_fx = app.handle_key(114, 0)
+    assert r_fx.len() == 1
+    match r_fx[0] {
+        .SearchAlgolia { query, .. } => assert query == "go"
+        _ => assert false
+    }
+
+    // Esc leaves GlobalSearch back to Feed
+    let _ = app.handle_key(terminal.KEY_ESCAPE, 0)
+    assert app.list_source == .Feed
+    assert app.quit == false
+}
+
+test "overlays click story and mouse wheel scrolling" {
+    let app = app_test_make_app()
+    let _ = app.start_initial_load()
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: app.stories_req_id
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+
+    // Help overlay via '?' and close via Esc
+    let _ = app.handle_key(63, 0)
+    assert app.overlay == .Help
+    let _ = app.handle_key(terminal.KEY_ESCAPE, 0)
+    assert app.overlay == .None
+
+    // ClickStory on unselected selects; second click opens comments
+    let c1 = app.apply_msg(move Msg.ClickStory { idx: 1 })
+    assert app.selected == 1
+    assert app.view == .List
+    assert c1.len() == 0
+
+    let c2 = app.apply_msg(move Msg.ClickStory { idx: 1 })
+    assert app.view == .Comments
+    assert c2.len() == 2
+
+    // Backspace returns to list
+    let _ = app.handle_key(terminal.KEY_BACKSPACE, 0)
+    assert app.view == .List
+
+    // Split pane preview scroll via '{' / '}' and mouse wheel
+    let _ = app.handle_key(119, 0) // 'w'
+    assert app.split_pane == true
+    let _ = app.handle_key(125, 0) // '}'
+    assert app.preview_scroll == 1
+    let _ = app.handle_scroll(true, true)
+    assert app.preview_scroll == 4
+    let _ = app.handle_key(123, 0) // '{'
+    assert app.preview_scroll == 3
+    let _ = app.handle_scroll(false, true)
+    assert app.preview_scroll == 0
+
+    // PickTheme and CloseOverlay
+    let _ = app.handle_key(84, 0) // 'T'
+    let _ = app.handle_scroll(true, false) // live preview to Pincer
+    assert app.theme == .Pincer
+    let _ = app.apply_msg(move Msg.CloseOverlay)
+    assert app.overlay == .None
+    assert app.theme == .Dark
+
+    let pt = app.apply_msg(move Msg.PickTheme { idx: 3 })
+    assert app.theme == .TokyoNight
+    assert pt.len() == 1
+
+    // Ctrl-C quits even inside a prompt
+    let _ = app.handle_key(47, 0) // '/'
+    assert app.prompt == .LocalFilter
+    let _ = app.handle_key(99, terminal.MOD_CTRL)
+    assert app.quit == true
+}
+
+test "in-view search comments permalink link picker actions and errors" {
+    let app = app_test_make_app()
+    let _ = app.start_initial_load()
+    let req = app.stories_req_id
+
+    // Stale StoriesFailed is ignored; matching sets Error status
+    let _ = app.apply_msg(move Msg.StoriesFailed { req_id: req + 5, feed: .Hottest, page: 1, error: "timeout" })
+    assert app.status_kind != .Error
+    let _ = app.apply_msg(move Msg.StoriesFailed { req_id: req, feed: .Hottest, page: 1, error: "timeout" })
+    assert app.status_kind == .Error
+    assert app.loading_stories == false
+
+    // Reload and open comments
+    let _ = app.handle_key(114, 0)
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: app.stories_req_id
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+    let _ = app.handle_key(terminal.KEY_ENTER, 0)
+    let _ = app.apply_msg(move Msg.DetailLoaded {
+        req_id: app.detail_req_id
+        story_key: "lobsters:s1"
+        preview: false
+        detail: StoryDetail { title: "Blood", comments: app_test_comments() }
+    })
+
+    // In-view search '/' -> "rust" jumps to comment index 4
+    let _ = app.handle_key(47, 0)
+    assert app.prompt == .InViewSearch
+    let _ = app.handle_key(114, 0) // 'r'
+    let _ = app.handle_key(117, 0) // 'u'
+    let _ = app.handle_key(115, 0) // 's'
+    let _ = app.handle_key(116, 0) // 't'
+    let _ = app.handle_key(terminal.KEY_ENTER, 0)
+    assert app.comment_selected == 4
+
+    // 'c' opens comment permalink, 'y' copies it
+    let c_fx = app.handle_key(99, 0)
+    assert c_fx.len() == 1
+    match c_fx[0] {
+        .OpenBrowser { url } => assert url == "https://lobste.rs/s/s1#c_c4"
+        _ => assert false
+    }
+    let y_fx = app.handle_key(121, 0)
+    assert y_fx.len() == 1
+    match y_fx[0] {
+        .CopyClipboard { text, .. } => assert text == "https://lobste.rs/s/s1#c_c4"
+        _ => assert false
+    }
+
+    // LinkPicker 'a' opens link in Article view
+    let _ = app.handle_key(103, 0) // g -> c0 (has https://example.com/a)
+    let _ = app.handle_key(76, 0)  // 'L'
+    assert app.overlay == .LinkPicker
+    let la_fx = app.handle_key(97, 0) // 'a'
+    assert app.overlay == .None
+    assert app.view == .Article
+    assert la_fx.len() == 1
+    match la_fx[0] {
+        .FetchArticle { url, .. } => assert url == "https://example.com/a"
+        _ => assert false
+    }
+
+    // PersistedState roundtrip
+    let snap = app.to_persisted_state()
+    let restored = App.new(UserConfig {}, snap)
+    assert restored.is_read("lobsters:s1")
+    assert restored.theme == app.theme
+}

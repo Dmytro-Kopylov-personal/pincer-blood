@@ -1,0 +1,1884 @@
+namespace pincer
+
+priv const APP_MAX_STORY_CACHE: u64 = 32
+priv const APP_MAX_DETAIL_CACHE: u64 = 64
+priv const APP_MAX_ARTICLE_CACHE: u64 = 32
+priv const APP_MAX_READ_KEYS: u64 = 2000
+priv const APP_TOAST_DURATION_TICKS: u64 = 30
+
+pub struct FeedPageCache {
+    stories: Vec<Story> = []
+    page: u64 = 1
+    loaded: bool = false
+}
+
+pub struct App {
+    // View & navigation
+    view: ViewMode = .List
+    list_source: ListSource = .Feed
+    overlay: OverlayMode = .None
+    prompt: PromptMode = .None
+    prompt_text: str = ""
+
+    // Feed & list state
+    feed: Feed = .Hottest
+    page: u64 = 1
+    density: ListDensity = .Compact
+    nav_mode: NavMode = .Paged
+    split_pane: bool = false
+    preview_scroll: u64 = 0
+    hide_read: bool = false
+    local_filter: str = ""
+
+    // Stories & selection
+    stories: Vec<Story> = []
+    selected: u64 = 0
+    list_scroll: u64 = 0
+
+    // Search results
+    search_query: str = ""
+    search_stories: Vec<Story> = []
+
+    // Bookmarks & read tracking
+    bookmarks: Vec<Story> = []
+    read_keys: Set<str> = Set.new()
+    read_order: Vec<str> = []
+
+    // Theme & display
+    theme: ThemeId = .Dark
+    theme_before_picker: ThemeId = .Dark
+    theme_picker_idx: u64 = 0
+    high_contrast: bool = false
+
+    // Comments view state
+    active_story: Option<Story> = .None
+    comments: Vec<Comment> = []
+    comment_selected: u64 = 0
+    comment_scroll: u64 = 0
+    folded_comments: Set<str> = Set.new()
+    comment_search: str = ""
+
+    // Split-pane preview state
+    preview_story_key: str = ""
+    preview_comments: Vec<Comment> = []
+    preview_loading: bool = false
+
+    // Article view state
+    article: Option<ArticleText> = .None
+    article_scroll: u64 = 0
+    article_search: str = ""
+
+    // Link picker state
+    picker_links: Vec<ArticleLink> = []
+    picker_idx: u64 = 0
+
+    // In-memory LRU caches (bounded Map)
+    story_cache: Map<str, Vec<Story>> = Map.new()
+    detail_cache: Map<str, StoryDetail> = Map.new()
+    article_cache: Map<str, ArticleText> = Map.new()
+
+    // Request tracking & loading flags
+    next_req_id: u64 = 1
+    stories_req_id: u64 = 0
+    detail_req_id: u64 = 0
+    preview_req_id: u64 = 0
+    article_req_id: u64 = 0
+    search_req_id: u64 = 0
+    loading_stories: bool = false
+    loading_detail: bool = false
+    loading_article: bool = false
+    loading_search: bool = false
+
+    // Status & toast
+    status_kind: StatusKind = .Info
+    status_msg: str = "Ready"
+    toast_text: str = ""
+    toast_is_error: bool = false
+    toast_ticks: u64 = 0
+    spinner_frame: u64 = 0
+
+    // Config
+    rss_feeds: Vec<RssFeedSource> = []
+    viewport_cols: u16 = 120
+    viewport_rows: u16 = 36
+    quit: bool = false
+}
+
+// --- Construction & State Accessors ---
+
+pub fn App.new(cfg: UserConfig, persisted: PersistedState) -> App {
+    let theme = persisted.theme
+    if !cfg.theme.is_empty() {
+        if ThemeId.from_slug(cfg.theme) is .Some(t) {
+            theme = t
+        }
+    }
+
+    let density = persisted.density
+    if !cfg.density.is_empty() {
+        let lower_d = std.text.lower(cfg.density)
+        if lower_d == "cozy" {
+            density = .Cozy
+        } else if lower_d == "compact" {
+            density = .Compact
+        }
+    }
+
+    let feed = Feed.Hottest
+    if !cfg.default_feed.is_empty() {
+        if Feed.from_name(cfg.default_feed) is .Some(f) {
+            feed = f
+        }
+    }
+
+    let read_keys: Set<str> = Set.new()
+    let read_order: Vec<str> = []
+    for k in persisted.read_keys {
+        if !k.is_empty() && !read_keys.contains(k) {
+            read_keys.insert(k.clone())
+            read_order.push(k.clone())
+        }
+    }
+
+    App {
+        feed: feed
+        density: density
+        nav_mode: persisted.nav_mode
+        split_pane: persisted.split_pane || cfg.split_pane
+        hide_read: persisted.hide_read
+        high_contrast: persisted.high_contrast || cfg.high_contrast
+        bookmarks: persisted.bookmarks.clone()
+        read_keys: read_keys
+        read_order: read_order
+        theme: theme
+        theme_before_picker: theme
+        theme_picker_idx: theme.index()
+        rss_feeds: cfg.feeds.clone()
+    }
+}
+
+pub fn App.start_initial_load(mut app: App) -> Vec<Effect> {
+    let f = app.feed
+    app_start_fetch_stories(mut app, f, 1, false, false)
+}
+
+pub fn App.is_read(app: App, key: str) -> bool {
+    app.read_keys.contains(key)
+}
+
+pub fn App.is_bookmarked(app: App, key: str) -> bool {
+    for b in app.bookmarks {
+        if b.key() == key {
+            return true
+        }
+    }
+    false
+}
+
+pub fn App.mark_read(mut app: App, key: str) {
+    if key.is_empty() { return }
+    if app.read_keys.contains(key) { return }
+    app.read_keys.insert(key.clone())
+    app.read_order.push(key.clone())
+    if app.read_order.len() > APP_MAX_READ_KEYS {
+        let trimmed: Vec<str> = []
+        let drop_n = app.read_order.len() - APP_MAX_READ_KEYS
+        for i in 0..app.read_order.len() {
+            if i < drop_n {
+                app.read_keys.remove(app.read_order[i])
+            } else {
+                trimmed.push(app.read_order[i].clone())
+            }
+        }
+        app.read_order = trimmed
+    }
+}
+
+pub fn App.to_persisted_state(app: App) -> PersistedState {
+    PersistedState {
+        theme: app.theme
+        density: app.density
+        nav_mode: app.nav_mode
+        split_pane: app.split_pane
+        hide_read: app.hide_read
+        high_contrast: app.high_contrast
+        read_keys: app.read_order.clone()
+        bookmarks: app.bookmarks.clone()
+    }
+}
+
+pub fn App.visible_stories(app: App) -> Vec<Story> {
+    let apply_hide_read = app.hide_read && app.list_source != .Bookmarks
+    let filter_lower = std.text.lower(app.local_filter.trim())
+    let out: Vec<Story> = []
+
+    match app.list_source {
+        .Bookmarks => {
+            for s in app.bookmarks {
+                if filter_lower.is_empty() || app_story_matches_filter(s, filter_lower) {
+                    out.push(s.clone())
+                }
+            }
+        }
+        .GlobalSearch => {
+            for s in app.search_stories {
+                if apply_hide_read && app.is_read(s.key()) { continue }
+                if filter_lower.is_empty() || app_story_matches_filter(s, filter_lower) {
+                    out.push(s.clone())
+                }
+            }
+        }
+        .Feed => {
+            for s in app.stories {
+                if apply_hide_read && app.is_read(s.key()) { continue }
+                if filter_lower.is_empty() || app_story_matches_filter(s, filter_lower) {
+                    out.push(s.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn App.selected_story(app: App) -> Option<Story> {
+    match app.view {
+        .List => {
+            let vis = app.visible_stories()
+            if app.selected < vis.len() {
+                .Some(vis[app.selected].clone())
+            } else {
+                .None
+            }
+        }
+        .Comments | .Article => app.active_story.clone()
+    }
+}
+
+pub fn App.visible_comment_indices(app: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let skipping = false
+    let skip_depth: u64 = 0
+    for i in 0..app.comments.len() {
+        let c = app.comments[i]
+        if skipping {
+            if c.depth > skip_depth {
+                continue
+            }
+            skipping = false
+        }
+        out.push(i)
+        if !c.short_id.is_empty() && app.folded_comments.contains(c.short_id) {
+            skipping = true
+            skip_depth = c.depth
+        }
+    }
+    out
+}
+
+pub fn App.folded_descendant_count(app: App, idx: u64) -> u64 {
+    if idx >= app.comments.len() { return 0 }
+    let base_depth = app.comments[idx].depth
+    let count: u64 = 0
+    let j = idx + 1
+    while j < app.comments.len() {
+        if app.comments[j].depth > base_depth {
+            count += 1
+            j += 1
+        } else {
+            break
+        }
+    }
+    count
+}
+
+pub fn App.selected_comment(app: App) -> Option<Comment> {
+    let vis = app.visible_comment_indices()
+    if app.comment_selected < vis.len() {
+        .Some(app.comments[vis[app.comment_selected]].clone())
+    } else {
+        .None
+    }
+}
+
+// --- Message Reducer ---
+
+pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
+    match msg {
+        .SelectTab { idx } => {
+            let .Some(f) = Feed.from_tab_index(idx) else { return [] }
+            app.view = .List
+            app_start_fetch_stories(mut app, f, 1, false, false)
+        }
+        .ToggleBookmarks => {
+            app_toggle_bookmarks(mut app)
+        }
+        .ClickStory { idx } => {
+            let vis = app.visible_stories()
+            if idx >= vis.len() { return [] }
+            if app.selected == idx {
+                app_open_comments_for_story(mut app, vis[idx].clone(), false)
+            } else {
+                app.selected = idx
+                app_sync_list_scroll(mut app)
+                let effects: Vec<Effect> = []
+                app_maybe_trigger_preview(mut app, mut effects)
+                effects
+            }
+        }
+        .PickTheme { idx } => {
+            let th = ThemeId.from_index(idx)
+            app.theme = th
+            app.theme_before_picker = th
+            app.theme_picker_idx = th.index()
+            app.overlay = .None
+            app_set_toast(mut app, "Theme: ${th.display_name()}", false)
+            [app_make_save_effect(app)]
+        }
+        .PickLink { idx } => {
+            if idx >= app.picker_links.len() { return [] }
+            let url = app.picker_links[idx].url.clone()
+            app.overlay = .None
+            [Effect.OpenBrowser { url: url }]
+        }
+        .CloseOverlay => {
+            if app.overlay == .ThemePicker {
+                app.theme = app.theme_before_picker
+                app.theme_picker_idx = app.theme.index()
+            }
+            app.overlay = .None
+            []
+        }
+        .StoriesLoaded { req_id, feed, page, append, stories } => {
+            if req_id != app.stories_req_id { return [] }
+            app.loading_stories = false
+            app_cache_put_stories(mut app.story_cache, app_story_cache_key(feed, page), stories.clone())
+            if append {
+                let seen: Set<str> = Set.new()
+                for existing in app.stories {
+                    seen.insert(existing.key())
+                }
+                for s in stories {
+                    let k = s.key()
+                    if !seen.contains(k) {
+                        seen.insert(move k)
+                        app.stories.push(s.clone())
+                    }
+                }
+                app.page = page
+            } else {
+                app.stories = stories
+                app.feed = feed
+                app.page = page
+                app.selected = 0
+                app.list_scroll = 0
+            }
+            app_clamp_selection(mut app)
+            let count = app.stories.len()
+            app_set_status(mut app, .Info, "${feed.label()} — $count stories (p.$page)")
+            let effects: Vec<Effect> = []
+            app_maybe_trigger_preview(mut app, mut effects)
+            effects
+        }
+        .StoriesFailed { req_id, feed, page, error } => {
+            if req_id != app.stories_req_id { return [] }
+            app.loading_stories = false
+            app_set_status(mut app, .Error, "Failed to load ${feed.label()} p.$page: $error")
+            []
+        }
+        .DetailLoaded { req_id, story_key, preview, detail } => {
+            if preview {
+                if req_id != app.preview_req_id { return [] }
+                app_cache_put_detail(mut app.detail_cache, story_key.clone(), detail.clone())
+                app.preview_loading = false
+                if app.preview_story_key == story_key {
+                    app.preview_comments = detail.comments
+                }
+                []
+            } else {
+                if req_id != app.detail_req_id { return [] }
+                app_cache_put_detail(mut app.detail_cache, story_key.clone(), detail.clone())
+                app.loading_detail = false
+                app.comments = detail.comments
+                app.comment_selected = 0
+                app.comment_scroll = 0
+                let count = app.comments.len()
+                app_set_status(mut app, .Info, "$count comments")
+                []
+            }
+        }
+        .DetailFailed { req_id, story_key, preview, error } => {
+            let _ = story_key
+            if preview {
+                if req_id != app.preview_req_id { return [] }
+                app.preview_loading = false
+                []
+            } else {
+                if req_id != app.detail_req_id { return [] }
+                app.loading_detail = false
+                app_set_status(mut app, .Error, "Failed to load comments: $error")
+                []
+            }
+        }
+        .ArticleLoaded { req_id, story_key, article } => {
+            if req_id != app.article_req_id { return [] }
+            app.loading_article = false
+            app_cache_put_article(mut app.article_cache, story_key, article.clone())
+            let wc = article.word_count
+            let mins = article.read_mins
+            app.article = .Some(article)
+            app.article_scroll = 0
+            app_set_status(mut app, .Info, "Article ($wc words, ~$mins min read)")
+            []
+        }
+        .ArticleFailed { req_id, story_key, error } => {
+            let _ = story_key
+            if req_id != app.article_req_id { return [] }
+            app.loading_article = false
+            app_set_status(mut app, .Error, "Failed to load article: $error")
+            []
+        }
+        .SearchLoaded { req_id, query, stories } => {
+            if req_id != app.search_req_id { return [] }
+            app.loading_search = false
+            app.search_query = query.clone()
+            app.search_stories = stories
+            app.list_source = .GlobalSearch
+            app.view = .List
+            app.selected = 0
+            app.list_scroll = 0
+            app_clamp_selection(mut app)
+            let count = app.search_stories.len()
+            app_set_status(mut app, .Info, "Search \"$query\": $count results")
+            let effects: Vec<Effect> = []
+            app_maybe_trigger_preview(mut app, mut effects)
+            effects
+        }
+        .SearchFailed { req_id, query, error } => {
+            if req_id != app.search_req_id { return [] }
+            app.loading_search = false
+            app_set_status(mut app, .Error, "Search \"$query\" failed: $error")
+            []
+        }
+        .ActionToast { text, is_error } => {
+            app_set_toast(mut app, text, is_error)
+            []
+        }
+        .Tick => {
+            app.spinner_frame += 1
+            if app.toast_ticks > 0 {
+                app.toast_ticks -= 1
+                if app.toast_ticks == 0 {
+                    app.toast_text = ""
+                    app.toast_is_error = false
+                }
+            }
+            []
+        }
+    }
+}
+
+// --- Keyboard Handler ---
+
+pub fn App.handle_key(mut app: App, code: u32, mods: u8) -> Vec<Effect> {
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0
+    let has_alt = (mods & terminal.MOD_ALT) != 0
+    let has_shift = (mods & terminal.MOD_SHIFT) != 0
+
+    // Ctrl-C always quits.
+    if has_ctrl && (code == 99 || code == 67) {
+        app.quit = true
+        return []
+    }
+
+    // Active prompt captures all input.
+    if app.prompt != .None {
+        return app_handle_prompt_key(mut app, code, has_ctrl, has_alt)
+    }
+
+    // Active overlay captures all input.
+    if app.overlay != .None {
+        return app_handle_overlay_key(mut app, code)
+    }
+
+    // Global shortcuts (when no prompt/overlay).
+    if !has_ctrl && !has_alt {
+        if code == 113 {
+            // 'q'
+            app.quit = true
+            return []
+        }
+        if code == 63 || code == terminal.KEY_F1 {
+            // '?' or F1
+            app.overlay = .Help
+            return []
+        }
+        if code == 84 {
+            // 'T'
+            app.theme_before_picker = app.theme
+            app.theme_picker_idx = app.theme.index()
+            app.overlay = .ThemePicker
+            return []
+        }
+        if code == 89 {
+            // 'Y' - copy original news story URL
+            if app.selected_story() is .Some(story) {
+                let u = story.target_url()
+                if !u.is_empty() {
+                    return [Effect.CopyClipboard { text: u, label: "story URL" }]
+                }
+            }
+            return []
+        }
+        if code == 109 {
+            // 'm' - toggle Paged/Infinite
+            app.nav_mode = match app.nav_mode {
+                .Paged => .Infinite
+                .Infinite => .Paged
+            }
+            let label = match app.nav_mode {
+                .Paged => "Paged"
+                .Infinite => "Infinite"
+            }
+            app_set_toast(mut app, "Navigation: $label", false)
+            return [app_make_save_effect(app)]
+        }
+    }
+
+    match app.view {
+        .List => app_handle_list_key(mut app, code, has_shift)
+        .Comments => app_handle_comments_key(mut app, code)
+        .Article => app_handle_article_key(mut app, code)
+    }
+}
+
+// --- Mouse Wheel Scroll Handler ---
+
+pub fn App.handle_scroll(mut app: App, down: bool, in_preview: bool) -> Vec<Effect> {
+    if app.overlay == .ThemePicker {
+        if down {
+            app.theme_picker_idx = (app.theme_picker_idx + 1) % 10
+        } else {
+            app.theme_picker_idx = (app.theme_picker_idx + 9) % 10
+        }
+        app.theme = ThemeId.from_index(app.theme_picker_idx)
+        return []
+    }
+    if app.overlay == .LinkPicker {
+        if down {
+            if !app.picker_links.is_empty() && app.picker_idx + 1 < app.picker_links.len() {
+                app.picker_idx += 1
+            }
+        } else if app.picker_idx > 0 {
+            app.picker_idx -= 1
+        }
+        return []
+    }
+    if app.overlay != .None {
+        return []
+    }
+
+    match app.view {
+        .List => {
+            if in_preview && app.split_pane {
+                if down {
+                    app.preview_scroll += 3
+                } else if app.preview_scroll >= 3 {
+                    app.preview_scroll -= 3
+                } else {
+                    app.preview_scroll = 0
+                }
+                return []
+            }
+            let vis = app.visible_stories()
+            if vis.is_empty() { return [] }
+            if down {
+                if app.selected + 1 < vis.len() {
+                    app.selected += 1
+                }
+            } else if app.selected > 0 {
+                app.selected -= 1
+            }
+            app_sync_list_scroll(mut app)
+            let effects: Vec<Effect> = []
+            app_maybe_trigger_preview(mut app, mut effects)
+            effects
+        }
+        .Comments => {
+            let vis = app.visible_comment_indices()
+            if vis.is_empty() { return [] }
+            if down {
+                if app.comment_selected + 1 < vis.len() {
+                    app.comment_selected += 1
+                }
+            } else if app.comment_selected > 0 {
+                app.comment_selected -= 1
+            }
+            app_sync_comment_scroll(mut app)
+            []
+        }
+        .Article => {
+            let max_s = app_article_max_scroll(app)
+            if down {
+                let next = app.article_scroll + 3
+                app.article_scroll = if next > max_s { max_s } else { next }
+            } else if app.article_scroll >= 3 {
+                app.article_scroll -= 3
+            } else {
+                app.article_scroll = 0
+            }
+            []
+        }
+    }
+}
+
+// --- Private Key Sub-handlers ---
+
+priv fn app_handle_prompt_key(mut app: App, code: u32, has_ctrl: bool, has_alt: bool) -> Vec<Effect> {
+    if code == terminal.KEY_ESCAPE {
+        let mode = app.prompt
+        app.prompt = .None
+        app.prompt_text = ""
+        if mode == .LocalFilter {
+            app.local_filter = ""
+            app_clamp_selection(mut app)
+            let effects: Vec<Effect> = []
+            app_maybe_trigger_preview(mut app, mut effects)
+            return effects
+        }
+        return []
+    }
+
+    if code == terminal.KEY_ENTER {
+        let mode = app.prompt
+        let text = app.prompt_text.clone()
+        app.prompt = .None
+        app.prompt_text = ""
+        match mode {
+            .LocalFilter => {
+                app.local_filter = text
+                app_clamp_selection(mut app)
+                let effects: Vec<Effect> = []
+                app_maybe_trigger_preview(mut app, mut effects)
+                return effects
+            }
+            .GlobalSearch => {
+                let q = text.trim()
+                if q.is_empty() { return [] }
+                let req_id = app_alloc_req_id(mut app)
+                app.search_req_id = req_id
+                app.loading_search = true
+                app.search_query = q.clone()
+                app_set_status(mut app, .Loading, "Searching \"$q\"...")
+                return [Effect.SearchAlgolia { req_id: req_id, query: q }]
+            }
+            .InViewSearch => {
+                let q = text.trim()
+                if app.view == .Comments {
+                    app.comment_search = q.clone()
+                    if !q.is_empty() {
+                        app_jump_comment_search(mut app, true)
+                    }
+                } else if app.view == .Article {
+                    app.article_search = q.clone()
+                    if !q.is_empty() {
+                        app_jump_article_search(mut app, true)
+                    }
+                }
+                return []
+            }
+            .None => return []
+        }
+    }
+
+    if code == terminal.KEY_BACKSPACE || code == 8 {
+        app.prompt_text = app_pop_last_utf8_char(app.prompt_text)
+        if app.prompt == .LocalFilter {
+            app.local_filter = app.prompt_text.clone()
+            app_clamp_selection(mut app)
+        }
+        return []
+    }
+
+    if !has_ctrl && !has_alt && app_is_printable_scalar(code) {
+        std.text.push_scalar(mut app.prompt_text, code)
+        if app.prompt == .LocalFilter {
+            app.local_filter = app.prompt_text.clone()
+            app_clamp_selection(mut app)
+        }
+    }
+    []
+}
+
+priv fn app_handle_overlay_key(mut app: App, code: u32) -> Vec<Effect> {
+    match app.overlay {
+        .Help => {
+            if code == 63 || code == terminal.KEY_ESCAPE || code == 113 || code == terminal.KEY_ENTER || code == terminal.KEY_F1 {
+                app.overlay = .None
+            }
+            []
+        }
+        .ThemePicker => {
+            if code == 106 || code == terminal.KEY_DOWN || code == 84 {
+                app.theme_picker_idx = (app.theme_picker_idx + 1) % 10
+                app.theme = ThemeId.from_index(app.theme_picker_idx)
+                return []
+            }
+            if code == 107 || code == terminal.KEY_UP {
+                app.theme_picker_idx = (app.theme_picker_idx + 9) % 10
+                app.theme = ThemeId.from_index(app.theme_picker_idx)
+                return []
+            }
+            if code == terminal.KEY_ENTER {
+                let th = ThemeId.from_index(app.theme_picker_idx)
+                app.theme = th
+                app.theme_before_picker = th
+                app.overlay = .None
+                app_set_toast(mut app, "Theme: ${th.display_name()}", false)
+                return [app_make_save_effect(app)]
+            }
+            if code == terminal.KEY_ESCAPE || code == 113 {
+                app.theme = app.theme_before_picker
+                app.theme_picker_idx = app.theme.index()
+                app.overlay = .None
+                return []
+            }
+            []
+        }
+        .LinkPicker => {
+            if code == 106 || code == terminal.KEY_DOWN {
+                if !app.picker_links.is_empty() && app.picker_idx + 1 < app.picker_links.len() {
+                    app.picker_idx += 1
+                }
+                return []
+            }
+            if code == 107 || code == terminal.KEY_UP {
+                if app.picker_idx > 0 {
+                    app.picker_idx -= 1
+                }
+                return []
+            }
+            if code == terminal.KEY_ENTER || code == 111 {
+                if app.picker_idx < app.picker_links.len() {
+                    let url = app.picker_links[app.picker_idx].url.clone()
+                    app.overlay = .None
+                    return [Effect.OpenBrowser { url: url }]
+                }
+                app.overlay = .None
+                return []
+            }
+            if code == 97 {
+                // 'a' - open link in-app via FetchArticle
+                if app.picker_idx < app.picker_links.len() {
+                    let link = app.picker_links[app.picker_idx].clone()
+                    app.overlay = .None
+                    return app_open_article_url(mut app, link.url, link.label, false)
+                }
+                app.overlay = .None
+                return []
+            }
+            if code == 121 {
+                // 'y' - copy link URL
+                if app.picker_idx < app.picker_links.len() {
+                    let url = app.picker_links[app.picker_idx].url.clone()
+                    app.overlay = .None
+                    return [Effect.CopyClipboard { text: url, label: "link URL" }]
+                }
+                app.overlay = .None
+                return []
+            }
+            if code == terminal.KEY_ESCAPE || code == 113 {
+                app.overlay = .None
+                return []
+            }
+            []
+        }
+        .None => []
+    }
+}
+
+priv fn app_handle_list_key(mut app: App, code: u32, has_shift: bool) -> Vec<Effect> {
+    // Navigation: j/Down, k/Up, g/Home, G/End, PageDown, PageUp
+    if code == 106 || code == terminal.KEY_DOWN {
+        let vis = app.visible_stories()
+        if !vis.is_empty() && app.selected + 1 < vis.len() {
+            app.selected += 1
+            app_sync_list_scroll(mut app)
+            let effects: Vec<Effect> = []
+            app_maybe_trigger_preview(mut app, mut effects)
+            return effects
+        }
+        return []
+    }
+    if code == 107 || code == terminal.KEY_UP {
+        if app.selected > 0 {
+            app.selected -= 1
+            app_sync_list_scroll(mut app)
+            let effects: Vec<Effect> = []
+            app_maybe_trigger_preview(mut app, mut effects)
+            return effects
+        }
+        return []
+    }
+    if code == 103 || code == terminal.KEY_HOME {
+        app.selected = 0
+        app.list_scroll = 0
+        let effects: Vec<Effect> = []
+        app_maybe_trigger_preview(mut app, mut effects)
+        return effects
+    }
+    if code == 71 || code == terminal.KEY_END {
+        let vis = app.visible_stories()
+        if !vis.is_empty() {
+            app.selected = vis.len() - 1
+            app_sync_list_scroll(mut app)
+            let effects: Vec<Effect> = []
+            app_maybe_trigger_preview(mut app, mut effects)
+            return effects
+        }
+        return []
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        let vis = app.visible_stories()
+        if !vis.is_empty() {
+            let step = app_list_page_step(app)
+            let next = app.selected + step
+            app.selected = if next >= vis.len() { vis.len() - 1 } else { next }
+            app_sync_list_scroll(mut app)
+            let effects: Vec<Effect> = []
+            app_maybe_trigger_preview(mut app, mut effects)
+            return effects
+        }
+        return []
+    }
+    if code == terminal.KEY_PAGE_UP {
+        let step = app_list_page_step(app)
+        app.selected = if app.selected > step { app.selected - step } else { 0 }
+        app_sync_list_scroll(mut app)
+        let effects: Vec<Effect> = []
+        app_maybe_trigger_preview(mut app, mut effects)
+        return effects
+    }
+
+    // Feed tab switching: Tab / Shift+Tab / '1'..'8'
+    if code == terminal.KEY_TAB {
+        let next_feed = if has_shift { app.feed.prev() } else { app.feed.next() }
+        return app_start_fetch_stories(mut app, next_feed, 1, false, false)
+    }
+    if code >= 49 && code <= 56 {
+        let idx = (code - 49).to_u64()
+        let .Some(f) = Feed.from_tab_index(idx) else { return [] }
+        return app_start_fetch_stories(mut app, f, 1, false, false)
+    }
+
+    // Refresh: 'r'
+    if code == 114 {
+        if app.list_source == .GlobalSearch && !app.search_query.is_empty() {
+            let q = app.search_query.clone()
+            let req_id = app_alloc_req_id(mut app)
+            app.search_req_id = req_id
+            app.loading_search = true
+            app_set_status(mut app, .Loading, "Searching \"$q\"...")
+            return [Effect.SearchAlgolia { req_id: req_id, query: q }]
+        }
+        if app.list_source == .Feed {
+            let f = app.feed
+            let p = app.page
+            return app_start_fetch_stories(mut app, f, p, false, true)
+        }
+        return []
+    }
+
+    // Paging: '[' and ']'
+    if code == 91 {
+        if app.list_source == .Feed && app.nav_mode == .Paged && app.page > 1 {
+            let f = app.feed
+            let p = app.page - 1
+            return app_start_fetch_stories(mut app, f, p, false, false)
+        }
+        return []
+    }
+    if code == 93 {
+        if app.list_source == .Feed {
+            let f = app.feed
+            let p = app.page + 1
+            match app.nav_mode {
+                .Paged => return app_start_fetch_stories(mut app, f, p, false, false)
+                .Infinite => return app_start_fetch_stories(mut app, f, p, true, true)
+            }
+        }
+        return []
+    }
+
+    // Open comments: Enter
+    if code == terminal.KEY_ENTER {
+        if app.selected_story() is .Some(story) {
+            return app_open_comments_for_story(mut app, story, false)
+        }
+        return []
+    }
+
+    // Open article: 'a'
+    if code == 97 {
+        if app.selected_story() is .Some(story) {
+            return app_open_article_for_story(mut app, story, false)
+        }
+        return []
+    }
+
+    // Open story URL in browser: 'o'
+    if code == 111 {
+        if app.selected_story() is .Some(story) {
+            let u = story.target_url()
+            if !u.is_empty() {
+                app.mark_read(story.key())
+                app_clamp_selection(mut app)
+                return [Effect.OpenBrowser { url: u }, app_make_save_effect(app)]
+            }
+        }
+        return []
+    }
+
+    // Open comments thread URL in browser: 'b'
+    if code == 98 {
+        if app.selected_story() is .Some(story) {
+            let u = if !story.comments_url.is_empty() { story.comments_url.clone() } else { story.target_url() }
+            if !u.is_empty() {
+                app.mark_read(story.key())
+                app_clamp_selection(mut app)
+                return [Effect.OpenBrowser { url: u }, app_make_save_effect(app)]
+            }
+        }
+        return []
+    }
+
+    // Toggle bookmark: 's'
+    if code == 115 {
+        if app.selected_story() is .Some(story) {
+            let key = story.key()
+            if app.is_bookmarked(key) {
+                let kept: Vec<Story> = []
+                for b in app.bookmarks {
+                    if b.key() != key {
+                        kept.push(b.clone())
+                    }
+                }
+                app.bookmarks = kept
+                app_clamp_selection(mut app)
+                app_set_toast(mut app, "Removed bookmark", false)
+            } else {
+                app.bookmarks.push(move story)
+                app_set_toast(mut app, "Bookmarked story", false)
+            }
+            return [app_make_save_effect(app)]
+        }
+        return []
+    }
+
+    // Toggle Bookmarks view: 'B'
+    if code == 66 {
+        return app_toggle_bookmarks(mut app)
+    }
+
+    // Toggle hide_read: 'u'
+    if code == 117 {
+        app.hide_read = !app.hide_read
+        app_clamp_selection(mut app)
+        let msg = if app.hide_read { "Hiding read stories" } else { "Showing all stories" }
+        app_set_toast(mut app, msg, false)
+        let effects: Vec<Effect> = [app_make_save_effect(app)]
+        app_maybe_trigger_preview(mut app, mut effects)
+        return effects
+    }
+
+    // Toggle Compact/Cozy: 'v'
+    if code == 118 {
+        app.density = match app.density {
+            .Compact => .Cozy
+            .Cozy => .Compact
+        }
+        let label = match app.density {
+            .Compact => "Compact"
+            .Cozy => "Cozy"
+        }
+        app_set_toast(mut app, "Density: $label", false)
+        app_sync_list_scroll(mut app)
+        return [app_make_save_effect(app)]
+    }
+
+    // Toggle split_pane: 'w'
+    if code == 119 {
+        app.split_pane = !app.split_pane
+        let label = if app.split_pane { "Split pane: On" } else { "Split pane: Off" }
+        app_set_toast(mut app, label, false)
+        let effects: Vec<Effect> = [app_make_save_effect(app)]
+        if app.split_pane {
+            app.preview_story_key = ""
+            app_maybe_trigger_preview(mut app, mut effects)
+        }
+        return effects
+    }
+
+    // Preview scroll: '{' and '}'
+    if code == 123 {
+        if app.preview_scroll > 0 {
+            app.preview_scroll -= 1
+        }
+        return []
+    }
+    if code == 125 {
+        app.preview_scroll += 1
+        return []
+    }
+
+    // Local filter prompt: '/'
+    if code == 47 {
+        app.prompt = .LocalFilter
+        app.prompt_text = app.local_filter.clone()
+        return []
+    }
+
+    // Global search prompt: 'S'
+    if code == 83 {
+        app.prompt = .GlobalSearch
+        app.prompt_text = app.search_query.clone()
+        return []
+    }
+
+    // Copy story URL: 'y'
+    if code == 121 {
+        if app.selected_story() is .Some(story) {
+            let u = story.target_url()
+            if !u.is_empty() {
+                return [Effect.CopyClipboard { text: u, label: "story URL" }]
+            }
+        }
+        return []
+    }
+
+    // Esc: clear local filter -> leave GlobalSearch/Bookmarks -> quit
+    if code == terminal.KEY_ESCAPE {
+        if !app.local_filter.is_empty() {
+            app.local_filter = ""
+            app_clamp_selection(mut app)
+            app_set_status(mut app, .Info, "Filter cleared")
+            let effects: Vec<Effect> = []
+            app_maybe_trigger_preview(mut app, mut effects)
+            return effects
+        }
+        if app.list_source != .Feed {
+            app.list_source = .Feed
+            app.selected = 0
+            app.list_scroll = 0
+            app_clamp_selection(mut app)
+            let lbl = app.feed.label()
+            app_set_status(mut app, .Info, lbl)
+            let effects: Vec<Effect> = []
+            app_maybe_trigger_preview(mut app, mut effects)
+            return effects
+        }
+        app.quit = true
+        return []
+    }
+
+    []
+}
+
+priv fn app_handle_comments_key(mut app: App, code: u32) -> Vec<Effect> {
+    if code == 106 || code == terminal.KEY_DOWN {
+        let vis = app.visible_comment_indices()
+        if !vis.is_empty() && app.comment_selected + 1 < vis.len() {
+            app.comment_selected += 1
+            app_sync_comment_scroll(mut app)
+        }
+        return []
+    }
+    if code == 107 || code == terminal.KEY_UP {
+        if app.comment_selected > 0 {
+            app.comment_selected -= 1
+            app_sync_comment_scroll(mut app)
+        }
+        return []
+    }
+    if code == 103 || code == terminal.KEY_HOME {
+        app.comment_selected = 0
+        app.comment_scroll = 0
+        return []
+    }
+    if code == 71 || code == terminal.KEY_END {
+        let vis = app.visible_comment_indices()
+        if !vis.is_empty() {
+            app.comment_selected = vis.len() - 1
+            app_sync_comment_scroll(mut app)
+        }
+        return []
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        let vis = app.visible_comment_indices()
+        if !vis.is_empty() {
+            let step = app_text_page_step(app)
+            let next = app.comment_selected + step
+            app.comment_selected = if next >= vis.len() { vis.len() - 1 } else { next }
+            app_sync_comment_scroll(mut app)
+        }
+        return []
+    }
+    if code == terminal.KEY_PAGE_UP {
+        let step = app_text_page_step(app)
+        app.comment_selected = if app.comment_selected > step { app.comment_selected - step } else { 0 }
+        app_sync_comment_scroll(mut app)
+        return []
+    }
+
+    // Fold/unfold subtree: 'z'
+    if code == 122 {
+        let vis = app.visible_comment_indices()
+        if app.comment_selected < vis.len() {
+            let raw_idx = vis[app.comment_selected]
+            let cid = app.comments[raw_idx].short_id.clone()
+            if !cid.is_empty() {
+                if app.folded_comments.contains(cid) {
+                    app.folded_comments.remove(cid)
+                } else {
+                    app.folded_comments.insert(move cid)
+                }
+            }
+        }
+        return []
+    }
+
+    // Next root comment: 'J'
+    if code == 74 {
+        let vis = app.visible_comment_indices()
+        let pos = app.comment_selected + 1
+        while pos < vis.len() {
+            if app.comments[vis[pos]].depth == 0 {
+                app.comment_selected = pos
+                app_sync_comment_scroll(mut app)
+                break
+            }
+            pos += 1
+        }
+        return []
+    }
+
+    // Previous root comment: 'K'
+    if code == 75 {
+        let vis = app.visible_comment_indices()
+        if app.comment_selected > 0 && app.comment_selected < vis.len() {
+            let pos = app.comment_selected
+            while pos > 0 {
+                pos -= 1
+                if app.comments[vis[pos]].depth == 0 {
+                    app.comment_selected = pos
+                    app_sync_comment_scroll(mut app)
+                    break
+                }
+            }
+        }
+        return []
+    }
+
+    // Jump to parent comment: 'P'
+    if code == 80 {
+        let vis = app.visible_comment_indices()
+        if app.comment_selected > 0 && app.comment_selected < vis.len() {
+            let cur_depth = app.comments[vis[app.comment_selected]].depth
+            if cur_depth > 0 {
+                let pos = app.comment_selected
+                while pos > 0 {
+                    pos -= 1
+                    if app.comments[vis[pos]].depth < cur_depth {
+                        app.comment_selected = pos
+                        app_sync_comment_scroll(mut app)
+                        break
+                    }
+                }
+            }
+        }
+        return []
+    }
+
+    // Next high-score comment (score >= 5): 'H'
+    if code == 72 {
+        let vis = app.visible_comment_indices()
+        if !vis.is_empty() {
+            let found = false
+            let pos = app.comment_selected + 1
+            while pos < vis.len() {
+                if app.comments[vis[pos]].score >= 5 {
+                    app.comment_selected = pos
+                    app_sync_comment_scroll(mut app)
+                    found = true
+                    break
+                }
+                pos += 1
+            }
+            if !found {
+                let wrap: u64 = 0
+                while wrap <= app.comment_selected && wrap < vis.len() {
+                    if app.comments[vis[wrap]].score >= 5 {
+                        app.comment_selected = wrap
+                        app_sync_comment_scroll(mut app)
+                        break
+                    }
+                    wrap += 1
+                }
+            }
+        }
+        return []
+    }
+
+    // Search in comments: '/' and 'n'
+    if code == 47 {
+        app.prompt = .InViewSearch
+        app.prompt_text = app.comment_search.clone()
+        return []
+    }
+    if code == 110 {
+        if !app.comment_search.is_empty() {
+            app_jump_comment_search(mut app, false)
+        }
+        return []
+    }
+
+    // Link picker: 'L'
+    if code == 76 {
+        let links: Vec<ArticleLink> = []
+        if app.selected_comment() is .Some(c) {
+            links = app_extract_simple_urls(c.comment_plain)
+        }
+        if links.is_empty() {
+            if app.active_story is .Some(st) {
+                links = app_extract_simple_urls(st.description_plain)
+                let su = st.target_url()
+                if !su.is_empty() && !app_links_contain_url(links, su) {
+                    links.push(ArticleLink { url: su, label: st.title.clone() })
+                }
+            }
+        }
+        if !links.is_empty() {
+            app.picker_links = links
+            app.picker_idx = 0
+            app.overlay = .LinkPicker
+        } else {
+            app_set_toast(mut app, "No links found", false)
+        }
+        return []
+    }
+
+    // Open selected comment permalink in browser: 'c'
+    if code == 99 {
+        if app.active_story is .Some(story) {
+            if app.selected_comment() is .Some(c) {
+                let u = comment_permalink_url(story.feed, story.short_id, c.short_id)
+                if !u.is_empty() {
+                    return [Effect.OpenBrowser { url: u }]
+                }
+            }
+        }
+        return []
+    }
+
+    // Copy selected comment permalink: 'y'
+    if code == 121 {
+        if app.active_story is .Some(story) {
+            if app.selected_comment() is .Some(c) {
+                let u = comment_permalink_url(story.feed, story.short_id, c.short_id)
+                if !u.is_empty() {
+                    return [Effect.CopyClipboard { text: u, label: "comment URL" }]
+                }
+            }
+            let su = story.target_url()
+            if !su.is_empty() {
+                return [Effect.CopyClipboard { text: su, label: "story URL" }]
+            }
+        }
+        return []
+    }
+
+    // Reload comments: 'r'
+    if code == 114 {
+        if app.active_story.clone() is .Some(story) {
+            return app_open_comments_for_story(mut app, story, true)
+        }
+        return []
+    }
+
+    // Switch to Article view: 'a'
+    if code == 97 {
+        if app.active_story.clone() is .Some(story) {
+            return app_open_article_for_story(mut app, story, false)
+        }
+        return []
+    }
+
+    // Return to List view: Esc or Backspace
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_BACKSPACE || code == 8 {
+        app.view = .List
+        let effects: Vec<Effect> = []
+        app_maybe_trigger_preview(mut app, mut effects)
+        return effects
+    }
+
+    []
+}
+
+priv fn app_handle_article_key(mut app: App, code: u32) -> Vec<Effect> {
+    if code == 106 || code == terminal.KEY_DOWN {
+        let max_s = app_article_max_scroll(app)
+        if app.article_scroll < max_s {
+            app.article_scroll += 1
+        }
+        return []
+    }
+    if code == 107 || code == terminal.KEY_UP {
+        if app.article_scroll > 0 {
+            app.article_scroll -= 1
+        }
+        return []
+    }
+    if code == terminal.KEY_PAGE_DOWN || code == 32 {
+        let step = app_text_page_step(app)
+        let max_s = app_article_max_scroll(app)
+        let next = app.article_scroll + step
+        app.article_scroll = if next > max_s { max_s } else { next }
+        return []
+    }
+    if code == terminal.KEY_PAGE_UP {
+        let step = app_text_page_step(app)
+        app.article_scroll = if app.article_scroll > step { app.article_scroll - step } else { 0 }
+        return []
+    }
+    if code == 103 || code == terminal.KEY_HOME {
+        app.article_scroll = 0
+        return []
+    }
+    if code == 71 || code == terminal.KEY_END {
+        app.article_scroll = app_article_max_scroll(app)
+        return []
+    }
+
+    // Search in article: '/' and 'n'
+    if code == 47 {
+        app.prompt = .InViewSearch
+        app.prompt_text = app.article_search.clone()
+        return []
+    }
+    if code == 110 {
+        if !app.article_search.is_empty() {
+            app_jump_article_search(mut app, false)
+        }
+        return []
+    }
+
+    // Link picker: 'L'
+    if code == 76 {
+        if app.article.clone() is .Some(art) {
+            if !art.links.is_empty() {
+                app.picker_links = art.links
+                app.picker_idx = 0
+                app.overlay = .LinkPicker
+                return []
+            }
+            let extracted = app_extract_simple_urls(art.text)
+            if !extracted.is_empty() {
+                app.picker_links = extracted
+                app.picker_idx = 0
+                app.overlay = .LinkPicker
+                return []
+            }
+        }
+        app_set_toast(mut app, "No links in article", false)
+        return []
+    }
+
+    // Reload article bypassing cache: 'r'
+    if code == 114 {
+        let art_opt = app.article.clone()
+        let story_opt = app.active_story.clone()
+        if art_opt is .Some(art) {
+            if !art.url.is_empty() {
+                if story_opt is .Some(story) {
+                    if story.target_url() == art.url {
+                        return app_open_article_for_story(mut app, story, true)
+                    }
+                }
+                return app_open_article_url(mut app, art.url, art.title, true)
+            }
+        }
+        if story_opt is .Some(story) {
+            return app_open_article_for_story(mut app, story, true)
+        }
+        return []
+    }
+
+    // Copy story URL: 'y'
+    if code == 121 {
+        let u = app_article_or_story_url(app)
+        if !u.is_empty() {
+            return [Effect.CopyClipboard { text: u, label: "story URL" }]
+        }
+        return []
+    }
+
+    // Open article URL in browser: 'o'
+    if code == 111 {
+        let u = app_article_or_story_url(app)
+        if !u.is_empty() {
+            return [Effect.OpenBrowser { url: u }]
+        }
+        return []
+    }
+
+    // Return to List view: Esc or Backspace
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_BACKSPACE || code == 8 {
+        app.view = .List
+        let effects: Vec<Effect> = []
+        app_maybe_trigger_preview(mut app, mut effects)
+        return effects
+    }
+
+    []
+}
+
+// --- Private State Transition Helpers ---
+
+priv fn app_alloc_req_id(mut app: App) -> u64 {
+    let id = app.next_req_id
+    app.next_req_id += 1
+    id
+}
+
+priv fn app_make_save_effect(app: App) -> Effect {
+    Effect.SaveState { snapshot: app.to_persisted_state() }
+}
+
+priv fn app_set_status(mut app: App, kind: StatusKind, msg: str) {
+    app.status_kind = kind
+    app.status_msg = msg.clone()
+}
+
+priv fn app_set_toast(mut app: App, text: str, is_error: bool) {
+    app.toast_text = text.clone()
+    app.toast_is_error = is_error
+    app.toast_ticks = APP_TOAST_DURATION_TICKS
+}
+
+priv fn app_story_cache_key(feed: Feed, page: u64) -> str {
+    "${feed.tab_index()}:$page"
+}
+
+priv fn app_toggle_bookmarks(mut app: App) -> Vec<Effect> {
+    app.view = .List
+    if app.list_source == .Bookmarks {
+        app.list_source = .Feed
+        let lbl = app.feed.label()
+        app_set_status(mut app, .Info, lbl)
+    } else {
+        app.list_source = .Bookmarks
+        let count = app.bookmarks.len()
+        app_set_status(mut app, .Info, "Bookmarks ($count)")
+    }
+    app.selected = 0
+    app.list_scroll = 0
+    app_clamp_selection(mut app)
+    let effects: Vec<Effect> = []
+    app_maybe_trigger_preview(mut app, mut effects)
+    effects
+}
+
+priv fn app_start_fetch_stories(mut app: App, feed: Feed, page: u64, append: bool, bypass_cache: bool) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    app.list_source = .Feed
+    app.feed = feed
+    app.page = page
+
+    if !append && !bypass_cache {
+        let ck = app_story_cache_key(feed, page)
+        if app.story_cache.lookup(ck) is .Some(cached) {
+            app.stories = cached
+            app.selected = 0
+            app.list_scroll = 0
+            app.loading_stories = false
+            app.stories_req_id = app_alloc_req_id(mut app)
+            app_clamp_selection(mut app)
+            let count = app.stories.len()
+            app_set_status(mut app, .Info, "${feed.label()} (cached, $count stories)")
+            app_maybe_trigger_preview(mut app, mut effects)
+            return effects
+        }
+    }
+
+    let req_id = app_alloc_req_id(mut app)
+    app.stories_req_id = req_id
+    app.loading_stories = true
+    if !append {
+        app.selected = 0
+        app.list_scroll = 0
+    }
+    app_set_status(mut app, .Loading, "Loading ${feed.label()} (p.$page)...")
+    effects.push(Effect.FetchStories {
+        req_id: req_id
+        feed: feed
+        page: page
+        append: append
+        rss_feeds: app.rss_feeds.clone()
+    })
+    effects
+}
+
+priv fn app_maybe_trigger_preview(mut app: App, mut effects: Vec<Effect>) {
+    if !app.split_pane || app.view != .List { return }
+    let .Some(story) = app.selected_story() else {
+        app.preview_story_key = ""
+        app.preview_comments = []
+        app.preview_loading = false
+        return
+    }
+    let key = story.key()
+    if key == app.preview_story_key && (!app.preview_comments.is_empty() || app.preview_loading) {
+        return
+    }
+    app.preview_story_key = key.clone()
+    app.preview_scroll = 0
+    if app.detail_cache.lookup(key) is .Some(detail) {
+        app.preview_comments = detail.comments
+        app.preview_loading = false
+        return
+    }
+    app.preview_comments = []
+    app.preview_loading = true
+    let req_id = app_alloc_req_id(mut app)
+    app.preview_req_id = req_id
+    effects.push(Effect.FetchDetail {
+        req_id: req_id
+        feed: story.feed
+        short_id: story.short_id.clone()
+        story_key: key
+        preview: true
+    })
+}
+
+priv fn app_open_comments_for_story(mut app: App, story: Story, bypass_cache: bool) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    let key = story.key()
+    app.mark_read(key)
+    effects.push(app_make_save_effect(app))
+
+    app.view = .Comments
+    app.active_story = .Some(story.clone())
+    app.comment_selected = 0
+    app.comment_scroll = 0
+    app.folded_comments = Set.new()
+    app.comment_search = ""
+
+    if !bypass_cache {
+        if app.detail_cache.lookup(key) is .Some(detail) {
+            app.comments = detail.comments
+            app.loading_detail = false
+            app.detail_req_id = app_alloc_req_id(mut app)
+            let count = app.comments.len()
+            app_set_status(mut app, .Info, "$count comments (cached)")
+            return effects
+        }
+    }
+
+    app.comments = []
+    app.loading_detail = true
+    let req_id = app_alloc_req_id(mut app)
+    app.detail_req_id = req_id
+    app_set_status(mut app, .Loading, "Loading comments...")
+    effects.push(Effect.FetchDetail {
+        req_id: req_id
+        feed: story.feed
+        short_id: story.short_id.clone()
+        story_key: key
+        preview: false
+    })
+    effects
+}
+
+priv fn app_open_article_for_story(mut app: App, story: Story, bypass_cache: bool) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    let key = story.key()
+    app.mark_read(key)
+    effects.push(app_make_save_effect(app))
+
+    app.view = .Article
+    app.active_story = .Some(story.clone())
+    app.article_scroll = 0
+    app.article_search = ""
+
+    if !bypass_cache {
+        if app.article_cache.lookup(key) is .Some(art) {
+            app.article = .Some(art)
+            app.loading_article = false
+            app.article_req_id = app_alloc_req_id(mut app)
+            app_set_status(mut app, .Info, "Article loaded (cached)")
+            return effects
+        }
+    }
+
+    app.article = .None
+    app.loading_article = true
+    let req_id = app_alloc_req_id(mut app)
+    app.article_req_id = req_id
+    app_set_status(mut app, .Loading, "Loading article...")
+    effects.push(Effect.FetchArticle {
+        req_id: req_id
+        story_key: key
+        url: story.target_url()
+        fallback_title: story.title.clone()
+        self_text: story.description_plain.clone()
+    })
+    effects
+}
+
+priv fn app_open_article_url(mut app: App, url: str, label: str, bypass_cache: bool) -> Vec<Effect> {
+    let key = "link:$url"
+    app.view = .Article
+    app.article_scroll = 0
+    app.article_search = ""
+
+    if !bypass_cache {
+        if app.article_cache.lookup(key) is .Some(art) {
+            app.article = .Some(art)
+            app.loading_article = false
+            app.article_req_id = app_alloc_req_id(mut app)
+            app_set_status(mut app, .Info, "Article loaded (cached)")
+            return []
+        }
+    }
+
+    app.article = .None
+    app.loading_article = true
+    let req_id = app_alloc_req_id(mut app)
+    app.article_req_id = req_id
+    app_set_status(mut app, .Loading, "Loading article...")
+    [Effect.FetchArticle {
+        req_id: req_id
+        story_key: key
+        url: url.clone()
+        fallback_title: label.clone()
+        self_text: ""
+    }]
+}
+
+priv fn app_article_or_story_url(app: App) -> str {
+    if app.article is .Some(art) {
+        if !art.url.is_empty() {
+            return art.url.clone()
+        }
+    }
+    if app.active_story is .Some(st) {
+        return st.target_url()
+    }
+    ""
+}
+
+// --- Scroll & Selection Sync ---
+
+priv fn app_list_page_step(app: App) -> u64 {
+    let rows = if app.viewport_rows > 8 { (app.viewport_rows - 6).to_u64() } else { 10 }
+    let per_item: u64 = match app.density {
+        .Compact => 1
+        .Cozy => 2
+    }
+    let step = rows / per_item
+    if step == 0 { 1 } else { step }
+}
+
+priv fn app_text_page_step(app: App) -> u64 {
+    if app.viewport_rows > 8 { (app.viewport_rows - 6).to_u64() } else { 10 }
+}
+
+priv fn app_clamp_selection(mut app: App) {
+    let vis = app.visible_stories()
+    if vis.is_empty() {
+        app.selected = 0
+        app.list_scroll = 0
+        return
+    }
+    if app.selected >= vis.len() {
+        app.selected = vis.len() - 1
+    }
+    app_sync_list_scroll(mut app)
+}
+
+priv fn app_sync_list_scroll(mut app: App) {
+    let step = app_list_page_step(app)
+    if app.selected < app.list_scroll {
+        app.list_scroll = app.selected
+    } else if app.selected >= app.list_scroll + step {
+        app.list_scroll = app.selected - step + 1
+    }
+}
+
+priv fn app_sync_comment_scroll(mut app: App) {
+    let step = app_text_page_step(app)
+    if app.comment_selected < app.comment_scroll {
+        app.comment_scroll = app.comment_selected
+    } else if app.comment_selected >= app.comment_scroll + step {
+        app.comment_scroll = app.comment_selected - step + 1
+    }
+}
+
+priv fn app_article_max_scroll(app: App) -> u64 {
+    let .Some(art) = app.article else { return 0 }
+    let lines = art.text.lines()
+    if lines.len() > 1 { lines.len() - 1 } else { 0 }
+}
+
+// --- In-View Search ---
+
+priv fn app_jump_comment_search(mut app: App, from_start: bool) {
+    let q = std.text.lower(app.comment_search.trim())
+    if q.is_empty() { return }
+    let vis = app.visible_comment_indices()
+    if vis.is_empty() { return }
+
+    let start = if from_start { 0 } else { (app.comment_selected + 1) % vis.len() }
+    for offset in 0..vis.len() {
+        let pos = (start + offset) % vis.len()
+        let c = app.comments[vis[pos]]
+        if app_contains_icase(c.comment_plain, q) || app_contains_icase(c.commenting_user, q) {
+            app.comment_selected = pos
+            app_sync_comment_scroll(mut app)
+            return
+        }
+    }
+    app_set_toast(mut app, "No matching comment", false)
+}
+
+priv fn app_jump_article_search(mut app: App, from_start: bool) {
+    let q = std.text.lower(app.article_search.trim())
+    if q.is_empty() { return }
+    let .Some(art) = app.article else { return }
+    let lines = art.text.lines()
+    if lines.is_empty() { return }
+
+    let start = if from_start { 0 } else { (app.article_scroll + 1) % lines.len() }
+    for offset in 0..lines.len() {
+        let line_idx = (start + offset) % lines.len()
+        if app_contains_icase(lines[line_idx], q) {
+            app.article_scroll = line_idx
+            return
+        }
+    }
+    app_set_toast(mut app, "No match in article", false)
+}
+
+// --- Bounded LRU Map Helpers ---
+
+priv fn app_cache_put_stories(mut m: Map<str, Vec<Story>>, move key: str, move val: Vec<Story>) {
+    if m.contains(key) {
+        let _ = m.shift_remove(key)
+    } else if m.len() >= APP_MAX_STORY_CACHE {
+        let oldest = m.keys_view()[0].clone()
+        let _ = m.shift_remove(oldest)
+    }
+    m.insert(move key, move val)
+}
+
+priv fn app_cache_put_detail(mut m: Map<str, StoryDetail>, move key: str, move val: StoryDetail) {
+    if m.contains(key) {
+        let _ = m.shift_remove(key)
+    } else if m.len() >= APP_MAX_DETAIL_CACHE {
+        let oldest = m.keys_view()[0].clone()
+        let _ = m.shift_remove(oldest)
+    }
+    m.insert(move key, move val)
+}
+
+priv fn app_cache_put_article(mut m: Map<str, ArticleText>, move key: str, move val: ArticleText) {
+    if m.contains(key) {
+        let _ = m.shift_remove(key)
+    } else if m.len() >= APP_MAX_ARTICLE_CACHE {
+        let oldest = m.keys_view()[0].clone()
+        let _ = m.shift_remove(oldest)
+    }
+    m.insert(move key, move val)
+}
+
+// --- Pure Text / URL Helpers ---
+
+priv fn app_contains_icase(haystack: str, needle_lower: str) -> bool {
+    if needle_lower.is_empty() { return true }
+    std.text.lower(haystack).contains(needle_lower)
+}
+
+priv fn app_story_matches_filter(story: Story, filter_lower: str) -> bool {
+    if app_contains_icase(story.title, filter_lower) { return true }
+    if app_contains_icase(story.domain(), filter_lower) { return true }
+    if app_contains_icase(story.submitter_user, filter_lower) { return true }
+    for tag in story.tags {
+        if app_contains_icase(tag, filter_lower) { return true }
+        let hash_tag = "#$tag"
+        if app_contains_icase(hash_tag, filter_lower) { return true }
+    }
+    false
+}
+
+priv fn app_pop_last_utf8_char(s: str) -> str {
+    if s.is_empty() { return "" }
+    let prev = std.text.char_start_before(s, s.len())
+    s[0..prev].clone()
+}
+
+priv fn app_is_printable_scalar(code: u32) -> bool {
+    if code >= 32 && code < 127 { return true }
+    if code >= 160 && code < 55296 { return true }
+    if code > 63743 && code <= 1114111 { return true }
+    false
+}
+
+priv fn app_links_contain_url(links: Vec<ArticleLink>, url: str) -> bool {
+    for l in links {
+        if l.url == url { return true }
+    }
+    false
+}
+
+priv fn app_is_url_stop_byte(b: u8) -> bool {
+    b <= 32 || b == 60 || b == 62 || b == 34 || b == 39
+}
+
+priv fn app_is_url_trailing_punct(b: u8) -> bool {
+    b == 46 || b == 44 || b == 59 || b == 58 || b == 33 || b == 63 || b == 41 || b == 93 || b == 125
+}
+
+priv fn app_extract_simple_urls(text: str) -> Vec<ArticleLink> {
+    let links: Vec<ArticleLink> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let rest = text[i..n]
+        let is_http = rest.starts_with("https://") || rest.starts_with("http://")
+        if !is_http {
+            i += 1
+            while i < n && !text.is_char_boundary(i) {
+                i += 1
+            }
+            continue
+        }
+        let start = i
+        let end = i
+        while end < n {
+            if app_is_url_stop_byte(text.byte(end)) {
+                break
+            }
+            end += 1
+        }
+        while end > start && app_is_url_trailing_punct(text.byte(end - 1)) {
+            end -= 1
+        }
+        if end > start + 8 {
+            let url = text[start..end].clone()
+            if !app_links_contain_url(links, url) {
+                links.push(ArticleLink { url: url.clone(), label: url })
+            }
+        }
+        i = if end > start { end } else { start + 1 }
+    }
+    links
+}
