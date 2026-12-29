@@ -1,0 +1,500 @@
+namespace pincer
+
+/// Story source provider.
+@derive(Copy, Eq, Hash, Show)
+pub enum Source {
+    Lobsters
+    HackerNews
+    Rss
+}
+
+/// Top-level feed tabs (`1`-`8`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Feed {
+    All
+    Hottest
+    Newest
+    HnTop
+    HnNew
+    HnAsk
+    HnShow
+    Rss
+}
+
+pub const ALL_FEEDS: [Feed; 8] = [
+    Feed.All,
+    Feed.Hottest,
+    Feed.Newest,
+    Feed.HnTop,
+    Feed.HnNew,
+    Feed.HnAsk,
+    Feed.HnShow,
+    Feed.Rss,
+]
+
+pub fn Feed.tab_index(f: Feed) -> u64 {
+    match f {
+        .All => 0
+        .Hottest => 1
+        .Newest => 2
+        .HnTop => 3
+        .HnNew => 4
+        .HnAsk => 5
+        .HnShow => 6
+        .Rss => 7
+    }
+}
+
+pub fn Feed.from_tab_index(idx: u64) -> Option<Feed> {
+    match idx {
+        0 => .Some(.All)
+        1 => .Some(.Hottest)
+        2 => .Some(.Newest)
+        3 => .Some(.HnTop)
+        4 => .Some(.HnNew)
+        5 => .Some(.HnAsk)
+        6 => .Some(.HnShow)
+        7 => .Some(.Rss)
+        _ => .None
+    }
+}
+
+pub fn Feed.next(f: Feed) -> Feed {
+    let idx = (f.tab_index() + 1) % 8
+    Feed.from_tab_index(idx) ?? .Hottest
+}
+
+pub fn Feed.prev(f: Feed) -> Feed {
+    let idx = (f.tab_index() + 7) % 8
+    Feed.from_tab_index(idx) ?? .Hottest
+}
+
+pub fn Feed.label(f: Feed) -> str {
+    match f {
+        .All => "All"
+        .Hottest => "Lobsters Hot"
+        .Newest => "Lobsters New"
+        .HnTop => "HN Top"
+        .HnNew => "HN New"
+        .HnAsk => "Ask HN"
+        .HnShow => "Show HN"
+        .Rss => "RSS"
+    }
+}
+
+pub fn Feed.short_tab(f: Feed) -> str {
+    match f {
+        .All => "1:All"
+        .Hottest => "2:Hot"
+        .Newest => "3:New"
+        .HnTop => "4:HN"
+        .HnNew => "5:HN New"
+        .HnAsk => "6:Ask"
+        .HnShow => "7:Show"
+        .Rss => "8:RSS"
+    }
+}
+
+pub fn Feed.source(f: Feed) -> Option<Source> {
+    match f {
+        .All => .None
+        .Hottest | .Newest => .Some(.Lobsters)
+        .HnTop | .HnNew | .HnAsk | .HnShow => .Some(.HackerNews)
+        .Rss => .Some(.Rss)
+    }
+}
+
+pub fn Feed.source_badge(f: Feed) -> str {
+    match f {
+        .All => "[A]"
+        .Hottest | .Newest => "[L]"
+        .HnTop | .HnNew | .HnAsk | .HnShow => "[H]"
+        .Rss => "[R]"
+    }
+}
+
+pub fn Feed.source_key(f: Feed) -> str {
+    match f {
+        .All => "all"
+        .Hottest | .Newest => "lobsters"
+        .HnTop | .HnNew | .HnAsk | .HnShow => "hn"
+        .Rss => "rss"
+    }
+}
+
+pub fn Feed.hn_endpoint(f: Feed) -> str {
+    match f {
+        .HnTop => "topstories"
+        .HnNew => "newstories"
+        .HnAsk => "askstories"
+        .HnShow => "showstories"
+        _ => "topstories"
+    }
+}
+
+pub fn Feed.from_name(name: str) -> Option<Feed> {
+    match name {
+        "all" | "All" => .Some(.All)
+        "hottest" | "hot" | "Hottest" => .Some(.Hottest)
+        "newest" | "new" | "Newest" => .Some(.Newest)
+        "hn" | "hn-top" | "hntop" | "HnTop" => .Some(.HnTop)
+        "hn-new" | "hnnew" | "HnNew" => .Some(.HnNew)
+        "ask" | "hn-ask" | "hnask" | "HnAsk" => .Some(.HnAsk)
+        "show" | "hn-show" | "hnshow" | "HnShow" => .Some(.HnShow)
+        "rss" | "Rss" => .Some(.Rss)
+        _ => .None
+    }
+}
+
+/// Custom user-configured RSS / Atom feed.
+@derive(Eq, std.Json)
+pub struct RssFeedSource {
+    name: str
+    url: str
+}
+
+/// Story item normalized across Lobsters, Hacker News, and RSS/Atom.
+@derive(Eq, std.Json)
+pub struct Story {
+    short_id: str = ""
+    title: str = ""
+    url: str = ""
+    score: i64 = 0
+    comment_count: i64 = 0
+    tags: Vec<str> = []
+    submitter_user: str = ""
+    comments_url: str = ""
+    description_plain: str = ""
+    feed: Feed = .Hottest
+}
+
+/// Stable cross-feed story key (`<source>:<short_id>`).
+pub fn story_key(feed: Feed, short_id: str) -> str {
+    let prefix = feed.source_key()
+    "$prefix:$short_id"
+}
+
+pub fn Story.key(s: Story) -> str {
+    story_key(s.feed, s.short_id)
+}
+
+/// Best URL to open the original story link (falls back to comments URL).
+pub fn Story.target_url(s: Story) -> str {
+    if !s.url.is_empty() { s.url.clone() } else { s.comments_url.clone() }
+}
+
+/// Normalized host/domain for display (strips `www.`).
+pub fn Story.domain(s: Story) -> str {
+    let raw = s.target_url()
+    if raw.is_empty() { return "" }
+    let parsed = try std.url.parse(raw)
+    match parsed {
+        .Ok(u) => {
+            if u.host.starts_with("www.") {
+                u.host[4..].clone()
+            } else {
+                u.host.clone()
+            }
+        }
+        .Err(_) => ""
+    }
+}
+
+/// Content-type badge (`[PDF]`, `[VID]`, `[TEXT]`, or `""`).
+pub fn Story.content_badge(s: Story) -> str {
+    let u = s.url
+    if u.is_empty() && !s.description_plain.is_empty() {
+        return "[TEXT]"
+    }
+    if u.ends_with(".pdf") || u.ends_with(".PDF") || u.contains(".pdf?") || u.contains("/pdf/") {
+        return "[PDF]"
+    }
+    let dom = s.domain()
+    if dom == "youtube.com" || dom == "youtu.be" || dom == "vimeo.com" || dom == "twitch.tv" {
+        return "[VID]"
+    }
+    if !s.description_plain.is_empty() && (u.is_empty() || u == s.comments_url) {
+        return "[TEXT]"
+    }
+    ""
+}
+
+/// Single threaded comment.
+@derive(Eq, std.Json)
+pub struct Comment {
+    short_id: str = ""
+    comment_plain: str = ""
+    score: i64 = 0
+    depth: u64 = 0
+    commenting_user: str = ""
+    is_deleted: bool = false
+}
+
+/// Full story comments payload.
+@derive(Eq, std.Json)
+pub struct StoryDetail {
+    title: str = ""
+    url: str = ""
+    comments: Vec<Comment> = []
+}
+
+/// Permalink URL for a comment in a story thread.
+pub fn comment_permalink_url(feed: Feed, story_short_id: str, comment_short_id: str) -> str {
+    if comment_short_id.is_empty() { return "" }
+    match feed.source() {
+        .Some(.HackerNews) => "https://news.ycombinator.com/item?id=$comment_short_id"
+        .Some(.Lobsters) => {
+            if story_short_id.is_empty() { "" } else { "https://lobste.rs/s/$story_short_id#c_$comment_short_id" }
+        }
+        _ => ""
+    }
+}
+
+/// Extracted link for the inline link picker (`L`).
+@derive(Eq)
+pub struct ArticleLink {
+    url: str
+    label: str
+}
+
+/// Readable article body (extracted from HTML, plain text, or PDF).
+@derive(Eq)
+pub struct ArticleText {
+    title: str = ""
+    url: str = ""
+    text: str = ""
+    links: Vec<ArticleLink> = []
+    word_count: u64 = 0
+    read_mins: u64 = 1
+}
+
+/// All 10 built-in color themes.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ThemeId {
+    Dark
+    Pincer
+    Catppuccin
+    TokyoNight
+    Gruvbox
+    RosePine
+    Nord
+    Dracula
+    Light
+    Ansi
+}
+
+pub const ALL_THEMES: [ThemeId; 10] = [
+    ThemeId.Dark,
+    ThemeId.Pincer,
+    ThemeId.Catppuccin,
+    ThemeId.TokyoNight,
+    ThemeId.Gruvbox,
+    ThemeId.RosePine,
+    ThemeId.Nord,
+    ThemeId.Dracula,
+    ThemeId.Light,
+    ThemeId.Ansi,
+]
+
+pub fn ThemeId.slug(t: ThemeId) -> str {
+    match t {
+        .Dark => "dark"
+        .Pincer => "pincer"
+        .Catppuccin => "catppuccin"
+        .TokyoNight => "tokyo-night"
+        .Gruvbox => "gruvbox"
+        .RosePine => "rose-pine"
+        .Nord => "nord"
+        .Dracula => "dracula"
+        .Light => "light"
+        .Ansi => "ansi"
+    }
+}
+
+pub fn ThemeId.display_name(t: ThemeId) -> str {
+    match t {
+        .Dark => "Dark"
+        .Pincer => "Pincer"
+        .Catppuccin => "Catppuccin"
+        .TokyoNight => "Tokyo Night"
+        .Gruvbox => "Gruvbox"
+        .RosePine => "Rose Pine"
+        .Nord => "Nord"
+        .Dracula => "Dracula"
+        .Light => "Light"
+        .Ansi => "ANSI 16"
+    }
+}
+
+pub fn ThemeId.index(t: ThemeId) -> u64 {
+    match t {
+        .Dark => 0
+        .Pincer => 1
+        .Catppuccin => 2
+        .TokyoNight => 3
+        .Gruvbox => 4
+        .RosePine => 5
+        .Nord => 6
+        .Dracula => 7
+        .Light => 8
+        .Ansi => 9
+    }
+}
+
+pub fn ThemeId.from_index(idx: u64) -> ThemeId {
+    match idx % 10 {
+        0 => .Dark
+        1 => .Pincer
+        2 => .Catppuccin
+        3 => .TokyoNight
+        4 => .Gruvbox
+        5 => .RosePine
+        6 => .Nord
+        7 => .Dracula
+        8 => .Light
+        _ => .Ansi
+    }
+}
+
+pub fn ThemeId.from_slug(s: str) -> Option<ThemeId> {
+    match s {
+        "dark" => .Some(.Dark)
+        "pincer" => .Some(.Pincer)
+        "catppuccin" => .Some(.Catppuccin)
+        "tokyo-night" | "tokyonight" => .Some(.TokyoNight)
+        "gruvbox" => .Some(.Gruvbox)
+        "rose-pine" | "rosepine" => .Some(.RosePine)
+        "nord" => .Some(.Nord)
+        "dracula" => .Some(.Dracula)
+        "light" => .Some(.Light)
+        "ansi" => .Some(.Ansi)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ListDensity {
+    Compact
+    Cozy
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum NavMode {
+    Paged
+    Infinite
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ViewMode {
+    List
+    Comments
+    Article
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ListSource {
+    Feed
+    Bookmarks
+    GlobalSearch
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OverlayMode {
+    None
+    Help
+    ThemePicker
+    LinkPicker
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PromptMode {
+    None
+    LocalFilter
+    GlobalSearch
+    InViewSearch
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum StatusKind {
+    Info
+    Loading
+    Warn
+    Error
+}
+
+/// Typed error for API / provider / article operations.
+@derive(Eq, Show)
+pub enum ApiError {
+    InvalidUrl { detail: str }
+    Http { status: u16, detail: str }
+    Network { detail: str }
+    Parse { detail: str }
+    Unreadable { detail: str }
+    NotFound { detail: str }
+}
+
+pub fn ApiError.message(e: ApiError) -> str {
+    match e {
+        .InvalidUrl { detail } => "Invalid URL: $detail"
+        .Http { status, detail } => "HTTP $status: $detail"
+        .Network { detail } => "Network error: $detail"
+        .Parse { detail } => "Parse error: $detail"
+        .Unreadable { detail } => "Unreadable content: $detail"
+        .NotFound { detail } => "Not found: $detail"
+    }
+}
+
+/// Background work requested by the pure `App` state machine.
+pub enum Effect {
+    FetchStories { req_id: u64, feed: Feed, page: u64, append: bool, rss_feeds: Vec<RssFeedSource> }
+    FetchDetail { req_id: u64, feed: Feed, short_id: str, story_key: str, preview: bool }
+    FetchArticle { req_id: u64, story_key: str, url: str, fallback_title: str, self_text: str }
+    SearchAlgolia { req_id: u64, query: str }
+    OpenBrowser { url: str }
+    CopyClipboard { text: str, label: str }
+    SaveState { snapshot: PersistedState }
+}
+
+/// Messages delivered to the TUI update loop (from widget clicks or background workers).
+pub enum Msg {
+    SelectTab { idx: u64 }
+    ToggleBookmarks
+    ClickStory { idx: u64 }
+    PickTheme { idx: u64 }
+    PickLink { idx: u64 }
+    CloseOverlay
+    StoriesLoaded { req_id: u64, feed: Feed, page: u64, append: bool, stories: Vec<Story> }
+    StoriesFailed { req_id: u64, feed: Feed, page: u64, error: str }
+    DetailLoaded { req_id: u64, story_key: str, preview: bool, detail: StoryDetail }
+    DetailFailed { req_id: u64, story_key: str, preview: bool, error: str }
+    ArticleLoaded { req_id: u64, story_key: str, article: ArticleText }
+    ArticleFailed { req_id: u64, story_key: str, error: str }
+    SearchLoaded { req_id: u64, query: str, stories: Vec<Story> }
+    SearchFailed { req_id: u64, query: str, error: str }
+    ActionToast { text: str, is_error: bool }
+    Tick
+}
+
+/// Persisted user state (`~/.local/state/pincer/state-v2.json`).
+@derive(Eq, std.Json)
+pub struct PersistedState {
+    theme: ThemeId = .Dark
+    density: ListDensity = .Compact
+    nav_mode: NavMode = .Paged
+    split_pane: bool = false
+    hide_read: bool = false
+    high_contrast: bool = false
+    read_keys: Vec<str> = []
+    bookmarks: Vec<Story> = []
+}
+
+/// User configuration (`~/.config/pincer/config.json`).
+@derive(Eq, std.Json)
+pub struct UserConfig {
+    theme: str = ""
+    default_feed: str = ""
+    density: str = ""
+    split_pane: bool = false
+    high_contrast: bool = false
+    feeds: Vec<RssFeedSource> = []
+}

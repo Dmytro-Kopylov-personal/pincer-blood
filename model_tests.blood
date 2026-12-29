@@ -1,0 +1,66 @@
+namespace pincer
+
+test "feed tab cycle and badges" {
+    assert Feed.All.tab_index() == 0
+    assert Feed.Hottest.tab_index() == 1
+    assert Feed.Rss.tab_index() == 7
+    assert Feed.Rss.next() == .All
+    assert Feed.All.prev() == .Rss
+    assert Feed.Hottest.source_badge() == "[L]"
+    assert Feed.HnTop.source_badge() == "[H]"
+    assert Feed.Rss.source_badge() == "[R]"
+    assert Feed.All.source_badge() == "[A]"
+}
+
+test "story key domain and content badges" {
+    let pdf_story = Story {
+        short_id: "abc123"
+        title: "Paper"
+        url: "https://www.arxiv.org/pdf/2601.00001.pdf"
+        feed: .Hottest
+    }
+    assert pdf_story.key() == "lobsters:abc123"
+    assert pdf_story.domain() == "arxiv.org"
+    assert pdf_story.content_badge() == "[PDF]"
+
+    let vid_story = Story {
+        short_id: "999"
+        title: "Talk"
+        url: "https://youtu.be/dQw4w9WgXcQ"
+        feed: .HnTop
+    }
+    assert vid_story.key() == "hn:999"
+    assert vid_story.content_badge() == "[VID]"
+
+    let ask_story = Story {
+        short_id: "42"
+        title: "Ask HN"
+        url: ""
+        comments_url: "https://news.ycombinator.com/item?id=42"
+        description_plain: "What are you working on?"
+        feed: .HnAsk
+    }
+    assert ask_story.content_badge() == "[TEXT]"
+    assert ask_story.target_url() == "https://news.ycombinator.com/item?id=42"
+}
+
+test "theme slug roundtrip" {
+    for i in 0..10 {
+        let th = ThemeId.from_index(i)
+        assert ThemeId.from_slug(th.slug()) == .Some(th)
+        assert th.index() == i
+    }
+}
+
+test "persisted state json roundtrip" {
+    let st = PersistedState {
+        theme: .Pincer
+        density: .Cozy
+        nav_mode: .Infinite
+        split_pane: true
+        read_keys: ["lobsters:abc", "hn:123"]
+    }
+    let encoded = std.json.encode(st)
+    let decoded = std.json.decode<PersistedState>(encoded)?
+    assert decoded == st
+}
