@@ -557,7 +557,7 @@ pub fn html_to_plain_text(raw: str) -> str {
             if in_inline_code {
                 if is_close && tag_name == "code" {
                     in_inline_code = false
-                    let raw_code = code_buf.to_str() catch { _ => "" }
+                    let raw_code = code_buf.to_str() ?? ""
                     let decoded_code = decode_html_entities(raw_code)
                     let trimmed_code = decoded_code.trim()
                     if !trimmed_code.is_empty() {
@@ -718,7 +718,7 @@ pub fn html_to_plain_text(raw: str) -> str {
                     "a" => {
                         if in_link && !link_href.is_empty() {
                             let label_raw = if link_text_start <= out.len() {
-                                out.to_str_range(link_text_start, out.len()) catch { _ => "" }
+                                out.to_str_range(link_text_start, out.len()) ?? ""
                             } else {
                                 ""
                             }
@@ -769,7 +769,7 @@ pub fn html_to_plain_text(raw: str) -> str {
 
     // Flush unclosed inline code if any.
     if in_inline_code && code_buf.len() > 0 {
-        let raw_code = code_buf.to_str() catch { _ => "" }
+        let raw_code = code_buf.to_str() ?? ""
         let trimmed_code = decode_html_entities(raw_code).trim()
         if !trimmed_code.is_empty() {
             out.push_byte('`')

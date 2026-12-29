@@ -429,7 +429,7 @@ test "article view scrolling reload and Esc back to list" {
     assert app.article_scroll == 4
     let _ = app.handle_key(103, 0)
     assert app.article_scroll == 0
-    let _ = app.handle_scroll(true, false)
+    let _ = app.handle_scroll(ScrollInput { down: true, in_preview: false })
     assert app.article_scroll == 3
 
     // Reload 'r' bypasses article_cache and emits FetchArticle
@@ -542,16 +542,16 @@ test "overlays click story and mouse wheel scrolling" {
     assert app.split_pane == true
     let _ = app.handle_key(125, 0) // '}'
     assert app.preview_scroll == 1
-    let _ = app.handle_scroll(true, true)
+    let _ = app.handle_scroll(ScrollInput { down: true, in_preview: true })
     assert app.preview_scroll == 4
     let _ = app.handle_key(123, 0) // '{'
     assert app.preview_scroll == 3
-    let _ = app.handle_scroll(false, true)
+    let _ = app.handle_scroll(ScrollInput { down: false, in_preview: true })
     assert app.preview_scroll == 0
 
     // PickTheme and CloseOverlay
     let _ = app.handle_key(84, 0) // 'T'
-    let _ = app.handle_scroll(true, false) // live preview to Pincer
+    let _ = app.handle_scroll(ScrollInput { down: true, in_preview: false }) // live preview to Pincer
     assert app.theme == .Pincer
     let _ = app.apply_msg(move Msg.CloseOverlay)
     assert app.overlay == .None

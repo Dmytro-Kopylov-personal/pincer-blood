@@ -1,24 +1,486 @@
 namespace pincer
 
-priv fn probe(label: str, url: str) needs { http.Client, std.sys.Stdio } fails { std.sys.IoError } {
-    let req = http.ClientRequest.get(url)
-        .with_timeout(http.ClientTimeout { connect_ms: 8_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 8_000 })
-        .with_max_response_bytes(2 * 1024 * 1024)
-    let res = try http.Client.execute(req)
-    match res {
-        .Ok(resp) => {
-            std.sys.Stdio.write_out("$label: HTTP ${resp.status} (${resp.body.len()} bytes)\n")?
+const PINCER_VERSION: str = "0.2.0-blood"
+
+@derive(Copy)
+priv struct CliOptions {
+    show_help: bool = false
+    show_version: bool = false
+    smoke: bool = false
+    theme: Option<ThemeId> = .None
+    feed: Option<Feed> = .None
+    high_contrast: bool = false
+}
+
+priv fn main_parse_cli(args: Vec<str>) -> CliOptions {
+    let opts = CliOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            opts.show_help = true
+        } else if arg == "-V" || arg == "--version" {
+            opts.show_version = true
+        } else if arg == "--smoke" {
+            opts.smoke = true
+        } else if arg == "--high-contrast" {
+            opts.high_contrast = true
+        } else if arg == "--theme" && i + 1 < args.len() {
+            i += 1
+            if ThemeId.from_slug(args[i]) is .Some(th) {
+                opts.theme = .Some(th)
+            }
+        } else if arg == "--feed" && i + 1 < args.len() {
+            i += 1
+            if Feed.from_name(args[i]) is .Some(f) {
+                opts.feed = .Some(f)
+            }
         }
-        .Err(err) => {
-            std.sys.Stdio.write_out("$label: ERR ${err.describe()}\n")?
+        i += 1
+    }
+    opts
+}
+
+priv fn main_help_text() -> str {
+    "pincer-blood $PINCER_VERSION — Terminal client for Lobsters, Hacker News, and RSS/Atom feeds\n\nUsage:\n  pincer-blood [OPTIONS]\n\nOptions:\n  --theme <slug>     Start with theme (dark, pincer, catppuccin, tokyo-night, gruvbox, rose-pine, nord, dracula, light, ansi)\n  --feed <name>      Start with feed (all, hot, new, hn, hn-new, ask, show, rss)\n  --high-contrast    Enable high-contrast accessibility palette\n  --smoke            Run live end-to-end API + headless TUI smoke check and exit\n  -V, --version      Print version\n  -h, --help         Print this help\n"
+}
+
+priv fn main_is_safe_http_url(url: str) -> bool {
+    if url.len() == 0 || url.len() > 8192 { return false }
+    if !(url.starts_with("https://") || url.starts_with("http://")) { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b < 0x21 || b == 0x7f { return false }
+    }
+    true
+}
+
+priv fn main_open_browser(url: str) -> Result<(), str> needs { std.sys.Process } {
+    if !main_is_safe_http_url(url) {
+        return .Err("Refused unsafe URL")
+    }
+    let program = if std.os.target() is .MacOs {
+        "open"
+    } else if std.os.target() is .Windows {
+        "cmd"
+    } else {
+        "xdg-open"
+    }
+    let cmd = std.sys.command(program)
+    if std.os.target() is .Windows {
+        cmd.args = ["/c", "start", "", url.clone()]
+    } else {
+        cmd.args = [url.clone()]
+    }
+    cmd.timeout_ns = 10_000_000_000
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match res {
+        .Some(_) => .Ok(())
+        .None => .Err("Failed to launch browser ($program)")
+    }
+}
+
+priv fn main_copy_with_program(program: str, args: Vec<str>, text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 5_000_000_000
+    let spawned = try std.sys.spawn_stdin(cmd)
+    match move spawned {
+        .Err(_) => false
+        .Ok(child) => {
+            let payload = std.bytes.of_str(text)
+            let wrote = try child.write_all(payload.view_of())
+            match wrote {
+                .Ok(_) => {
+                    let closed = try std.sys.PipeChild.close_exit(move child)
+                    match closed {
+                        .Ok(ex) => ex is .Code(0)
+                        .Err(_) => false
+                    }
+                }
+                .Err(_) => {
+                    std.sys.PipeChild.abort(move child)
+                    false
+                }
+            }
         }
     }
 }
 
-pub fn main() fails { std.sys.IoError } {
-    provide { http.Client.Host } {
-        probe("lobsters", "https://lobste.rs/hottest.json")?
-        probe("hn-top", "https://hacker-news.firebaseio.com/v0/topstories.json")?
-        probe("algolia", "https://hn.algolia.com/api/v1/search?tags=story&hitsPerPage=2&query=rust")?
+priv fn main_copy_clipboard(text: str) -> Result<(), str> needs { std.sys.Process } {
+    if text.is_empty() {
+        return .Err("Nothing to copy")
+    }
+    if std.os.target() is .MacOs {
+        if main_copy_with_program("pbcopy", [], text) {
+            return .Ok(())
+        }
+        return .Err("pbcopy failed")
+    }
+    if main_copy_with_program("wl-copy", [], text) {
+        return .Ok(())
+    }
+    if main_copy_with_program("xclip", ["-selection", "clipboard"], text) {
+        return .Ok(())
+    }
+    if main_copy_with_program("xsel", ["--clipboard", "--input"], text) {
+        return .Ok(())
+    }
+    .Err("No clipboard tool found (pbcopy/wl-copy/xclip/xsel)")
+}
+
+priv fn main_send_msg(out: std.sync.Sink<Msg>, waker: terminal.Waker, move msg: Msg) needs { terminal.TermWakeSys } {
+    let _ = out.send(move msg)
+    let _ = waker.wake()
+}
+
+priv fn main_execute_effect(
+    move eff: Effect,
+    state_path: Option<str>,
+    out: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+) needs { http.Client, std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
+    match move eff {
+        .FetchStories { req_id, feed, page, append, rss_feeds } => {
+            let res = try fetch_stories(feed, page, rss_feeds)
+            match res {
+                .Ok(stories) => main_send_msg(out, waker, .StoriesLoaded { req_id, feed, page, append, stories })
+                .Err(err) => main_send_msg(out, waker, .StoriesFailed { req_id, feed, page, error: err.message() })
+            }
+        }
+        .FetchDetail { req_id, feed, short_id, story_key, preview } => {
+            let max_comments: u64 = if preview { 15 } else { 250 }
+            let res = try fetch_story_detail(feed, short_id, max_comments)
+            match res {
+                .Ok(detail) => main_send_msg(out, waker, .DetailLoaded { req_id, story_key, preview, detail })
+                .Err(err) => main_send_msg(out, waker, .DetailFailed { req_id, story_key, preview, error: err.message() })
+            }
+        }
+        .FetchArticle { req_id, story_key, url, fallback_title, self_text } => {
+            let res = try fetch_article(url, fallback_title, self_text)
+            match res {
+                .Ok(article) => main_send_msg(out, waker, .ArticleLoaded { req_id, story_key, article })
+                .Err(err) => main_send_msg(out, waker, .ArticleFailed { req_id, story_key, error: err.message() })
+            }
+        }
+        .SearchAlgolia { req_id, query } => {
+            let res = try search_hn_algolia(query)
+            match res {
+                .Ok(stories) => main_send_msg(out, waker, .SearchLoaded { req_id, query, stories })
+                .Err(err) => main_send_msg(out, waker, .SearchFailed { req_id, query, error: err.message() })
+            }
+        }
+        .OpenBrowser { url } => {
+            match main_open_browser(url) {
+                .Ok(_) => main_send_msg(out, waker, .ActionToast { text: "Opened in browser", is_error: false })
+                .Err(msg) => main_send_msg(out, waker, .ActionToast { text: msg, is_error: true })
+            }
+        }
+        .CopyClipboard { text, label } => {
+            match main_copy_clipboard(text) {
+                .Ok(_) => main_send_msg(out, waker, .ActionToast { text: "✓ Copied $label", is_error: false })
+                .Err(msg) => main_send_msg(out, waker, .ActionToast { text: msg, is_error: true })
+            }
+        }
+        .SaveState { snapshot } => {
+            if state_path is .Some(p) {
+                if (try save_state_to(p, snapshot)) is .Err(_) {
+                    main_send_msg(out, waker, .ActionToast { text: "Failed to save state", is_error: true })
+                }
+            }
+        }
+    }
+}
+
+priv fn main_dispatch_effects(jobs_sink: std.sync.Sink<Effect>, move effects: Vec<Effect>) {
+    for eff in move effects {
+        let _ = jobs_sink.try_send(move eff)
+    }
+}
+
+priv fn main_draw(mut app: App, mut v: tui.View<Msg>) {
+    app.viewport_cols = v.width()
+    app.viewport_rows = v.height()
+    draw_app(app, mut v)
+}
+
+priv fn main_on_msg(mut app: App, move msg: Msg, jobs_sink: std.sync.Sink<Effect>) -> tui.Action {
+    let effects = app.apply_msg(move msg)
+    main_dispatch_effects(jobs_sink, move effects)
+    if app.quit { .Quit } else { .Redraw }
+}
+
+priv fn main_on_event(mut app: App, ev: terminal.Event, rx: [u8], jobs_sink: std.sync.Sink<Effect>) -> tui.Action {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE {
+                return .None
+            }
+            if code == 'c' && (mods & terminal.MOD_CTRL) != 0 {
+                app.quit = true
+                return .Quit
+            }
+            let effects = app.handle_key(code, mods)
+            main_dispatch_effects(jobs_sink, move effects)
+            if app.quit { .Quit } else { .Redraw }
+        }
+        .Mouse { kind, col, .. } => {
+            if kind == terminal.MOUSE_SCROLL_DOWN || kind == terminal.MOUSE_SCROLL_UP {
+                let down = kind == terminal.MOUSE_SCROLL_DOWN
+                let split_x = (app.viewport_cols.to_u64() * 58) / 100
+                let in_preview = app.split_pane && app.viewport_cols >= 100 && col.to_u64() >= split_x
+                let effects = app.handle_scroll(ScrollInput { down, in_preview })
+                main_dispatch_effects(jobs_sink, move effects)
+                .Redraw
+            } else {
+                .None
+            }
+        }
+        .Resize { cols, rows, .. } => {
+            app.viewport_cols = cols.to_u16()
+            app.viewport_rows = rows.to_u16()
+            .Redraw
+        }
+        .Paste { span } => {
+            if app.prompt != .None {
+                let start = span.off.to_u64()
+                let end = start + span.len.to_u64()
+                if end <= rx.len() {
+                    if (try std.text.from_utf8_slice(rx[start..end])).ok() is .Some(raw) {
+                        let clean = sanitize_single_line(raw)
+                        app.prompt_text.push(clean)
+                        if app.prompt == .LocalFilter {
+                            app.local_filter = app.prompt_text.clone()
+                            app.selected = 0
+                            app.list_scroll = 0
+                        }
+                        return .Redraw
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn main_run_smoke(cfg: UserConfig, persisted: PersistedState) -> u8 needs { http.Client, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("pincer-blood $PINCER_VERSION live smoke check\n")?
+
+    let lobsters = try fetch_lobsters_stories(.Hottest, 1)
+    let lobsters_stories = match lobsters {
+        .Ok(xs) => {
+            std.sys.Stdio.write_out("  [OK] Lobsters Hottest: ${xs.len()} stories\n")?
+            xs
+        }
+        .Err(err) => {
+            std.sys.Stdio.write_out("  [ERR] Lobsters Hottest: ${err.message()}\n")?
+            return 1
+        }
+    }
+
+    let hn = try fetch_hn_stories(.HnTop, 1)
+    match hn {
+        .Ok(xs) => {
+            std.sys.Stdio.write_out("  [OK] HN Top: ${xs.len()} stories\n")?
+        }
+        .Err(err) => {
+            std.sys.Stdio.write_out("  [ERR] HN Top: ${err.message()}\n")?
+            return 1
+        }
+    }
+
+    let algolia = try search_hn_algolia("rust")
+    match algolia {
+        .Ok(xs) => {
+            std.sys.Stdio.write_out("  [OK] Algolia search ('rust'): ${xs.len()} hits\n")?
+        }
+        .Err(err) => {
+            std.sys.Stdio.write_out("  [ERR] Algolia search: ${err.message()}\n")?
+            return 1
+        }
+    }
+
+    // Exercise App + declarative TUI rendering headlessly with real live data.
+    let app = App.new(cfg, persisted)
+    let init_effs = app.start_initial_load()
+    let req_id = app.stories_req_id
+    let _ = init_effs
+    let _ = app.apply_msg(.StoriesLoaded {
+        req_id
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: lobsters_stories
+    })
+    let harness = tui.TestApp.new<Msg>(120, 36)
+    harness.draw { mut v => draw_app(app, mut v) }
+    let has_brand = harness.contains("pincer")
+    let has_first = if app.stories.len() > 0 {
+        let title = app.stories[0].title
+        let probe_len = if title.len() > 16 { title.floor_char_boundary(16) } else { title.len() }
+        let slice: view str = title[0..probe_len]
+        harness.contains(slice.to_owned())
+    } else {
+        true
+    }
+    if has_brand && has_first {
+        std.sys.Stdio.write_out("  [OK] Headless TUI render (120x36) verified with live Lobsters stories\n")?
+        0
+    } else {
+        std.sys.Stdio.write_out("  [ERR] Headless TUI render check failed\n")?
+        1
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        http.Client.Host,
+        http.Client.Redirects(http.RedirectConfig {}),
+        http.Client.Decompress(16 * 1024 * 1024),
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+    } {
+        let opts = main_parse_cli(std.os.args())
+        if opts.show_help {
+            return if (try std.sys.Stdio.write_out(main_help_text())) is .Ok(_) { 0 } else { 1 }
+        }
+        if opts.show_version {
+            return if (try std.sys.Stdio.write_out("pincer-blood $PINCER_VERSION\n")) is .Ok(_) { 0 } else { 1 }
+        }
+
+        let cfg = load_config()
+        let persisted = load_state()
+        if opts.theme is .Some(th) {
+            cfg.theme = th.slug()
+        }
+        if opts.feed is .Some(f) {
+            cfg.default_feed = f.label()
+        }
+        if opts.high_contrast {
+            cfg.high_contrast = true
+        }
+
+        if opts.smoke {
+            return main_run_smoke(cfg, persisted) catch {
+                std.sys.IoError { .. } => 1
+            }
+        }
+
+        let app = App.new(cfg, persisted)
+        if opts.feed is .Some(f) {
+            app.feed = f
+        }
+
+        let config = tui.RunConfig {
+            alt_screen: true
+            mouse: true
+            kitty: true
+            probes: true
+            title: "pincer-blood"
+        }
+        let rt = tui.Runtime.new<Msg>(120, 36, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(128)
+        defer std.sync.Channel.release(move inbox)
+        let jobs = std.sync.Channel.new<Effect>(64)
+        defer std.sync.Channel.release(move jobs)
+
+        let jobs_sink = jobs.sink()
+        defer std.sync.Sink.release(move jobs_sink)
+
+        let initial_effects = app.start_initial_load()
+        main_dispatch_effects(jobs_sink, move initial_effects)
+
+        let state_path = state_file_path()
+        let waker = wake.waker()
+        let tick_waker = wake.waker()
+
+        let status: i32 = scope {
+            let w1 = fork {
+                let out = inbox.sink()
+                defer std.sync.Sink.release(move out)
+                loop {
+                    let next_eff = try jobs.recv()
+                    match move next_eff {
+                        .Ok(eff) => main_execute_effect(move eff, state_path, out, waker)
+                        .Err(_) => break
+                    }
+                }
+            }
+            let w2 = fork {
+                let out = inbox.sink()
+                defer std.sync.Sink.release(move out)
+                loop {
+                    let next_eff = try jobs.recv()
+                    match move next_eff {
+                        .Ok(eff) => main_execute_effect(move eff, state_path, out, waker)
+                        .Err(_) => break
+                    }
+                }
+            }
+            let w3 = fork {
+                let out = inbox.sink()
+                defer std.sync.Sink.release(move out)
+                loop {
+                    let next_eff = try jobs.recv()
+                    match move next_eff {
+                        .Ok(eff) => main_execute_effect(move eff, state_path, out, waker)
+                        .Err(_) => break
+                    }
+                }
+            }
+            let w4 = fork {
+                let out = inbox.sink()
+                defer std.sync.Sink.release(move out)
+                loop {
+                    let next_eff = try jobs.recv()
+                    match move next_eff {
+                        .Ok(eff) => main_execute_effect(move eff, state_path, out, waker)
+                        .Err(_) => break
+                    }
+                }
+            }
+
+            let tick_task = fork {
+                let tick_out = inbox.sink()
+                defer std.sync.Sink.release(move tick_out)
+                loop {
+                    let slept = try std.tasks.sleep(std.time.millis(120))
+                    if slept is .Err(_) { break }
+                    if tick_out.try_send(.Tick) is .Err(.Closed { .. }) { break }
+                    let _ = tick_waker.wake()
+                }
+            }
+
+            let exit_code = tui.run(
+                mut rt,
+                mut app,
+                config,
+                wake,
+                inbox,
+                { mut s, mut v => main_draw(mut s, mut v) },
+                { mut s, move msg => main_on_msg(mut s, move msg, jobs_sink) },
+                { mut s, ev, rx => main_on_event(mut s, ev, rx, jobs_sink) },
+            )
+
+            std.sync.Channel.close(jobs)
+            std.sync.Channel.close(inbox)
+            std.tasks.Task.cancel(move tick_task)
+            let _ = std.tasks.Task.join(move w1)
+            let _ = std.tasks.Task.join(move w2)
+            let _ = std.tasks.Task.join(move w3)
+            let _ = std.tasks.Task.join(move w4)
+            exit_code
+        }
+
+        if (try save_state(app.to_persisted_state())) is .Err(_) {
+            std.sys.Stdio.eprintln("pincer-blood: warning: failed to save state")
+        }
+        if status == 0 { 0 } else { 1 }
     }
 }

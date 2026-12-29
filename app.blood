@@ -553,7 +553,15 @@ pub fn App.handle_key(mut app: App, code: u32, mods: u8) -> Vec<Effect> {
 
 // --- Mouse Wheel Scroll Handler ---
 
-pub fn App.handle_scroll(mut app: App, down: bool, in_preview: bool) -> Vec<Effect> {
+@derive(Copy, Eq)
+pub struct ScrollInput {
+    down: bool
+    in_preview: bool
+}
+
+pub fn App.handle_scroll(mut app: App, input: ScrollInput) -> Vec<Effect> {
+    let down = input.down
+    let in_preview = input.in_preview
     if app.overlay == .ThemePicker {
         if down {
             app.theme_picker_idx = (app.theme_picker_idx + 1) % 10
