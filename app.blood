@@ -1,16 +1,30 @@
 namespace pincer
 
-priv const APP_MAX_STORY_CACHE: u64 = 32
+priv const APP_MAX_STORY_CACHE: u64 = 50
 priv const APP_MAX_DETAIL_CACHE: u64 = 64
 priv const APP_MAX_ARTICLE_CACHE: u64 = 32
 priv const APP_MAX_IMAGE_CACHE: u64 = 32
 priv const APP_MAX_READ_KEYS: u64 = 2000
+priv const APP_MAX_RECENT_KEYS: u64 = 10
 priv const APP_TOAST_DURATION_TICKS: u64 = 30
+priv const APP_PREVIEW_DEBOUNCE_TICKS: u64 = 3
+priv const APP_AUTOSAVE_TICKS: u64 = 42
+priv const APP_KEEPALIVE_TICKS: u64 = 500
+priv const APP_TAB_REFRESH_TICKS: u64 = 250
+priv const APP_FRESH_TICKS: u64 = 500
+priv const APP_STALE_MAX_TICKS: u64 = 2500
 
 pub struct FeedPageCache {
     stories: Vec<Story> = []
     page: u64 = 1
     loaded: bool = false
+}
+
+pub struct FeedTabState {
+    stories: Vec<Story> = []
+    page: u64 = 1
+    selected: u64 = 0
+    list_scroll: u64 = 0
 }
 
 pub struct App {
@@ -20,6 +34,7 @@ pub struct App {
     overlay: OverlayMode = .None
     prompt: PromptMode = .None
     prompt_text: str = ""
+    keymap: KeymapPreset = .Vim
 
     // Feed & list state
     feed: Feed = .Hottest
@@ -30,11 +45,13 @@ pub struct App {
     preview_scroll: u64 = 0
     hide_read: bool = false
     local_filter: str = ""
+    prefetch_max_pages: u64 = 20
 
     // Stories & selection
     stories: Vec<Story> = []
     selected: u64 = 0
     list_scroll: u64 = 0
+    feed_states: Map<u64, FeedTabState> = Map.new()
 
     // Search results
     search_query: str = ""
@@ -44,6 +61,13 @@ pub struct App {
     bookmarks: Vec<Story> = []
     read_keys: Set<str> = Set.new()
     read_order: Vec<str> = []
+    recent_story_keys: Vec<str> = []
+
+    // Startup restore & warnings
+    pending_restore_story: str = ""
+    pending_restore_idx: u64 = 0
+    has_pending_restore: bool = false
+    startup_warnings: Vec<str> = []
 
     // Theme & display
     theme: ThemeId = .Dark
@@ -58,14 +82,17 @@ pub struct App {
     comment_scroll: u64 = 0
     folded_comments: Set<str> = Set.new()
     comment_search: str = ""
+    comments_expected_total: u64 = 0
 
     // Split-pane preview state
     preview_story_key: str = ""
     preview_comments: Vec<Comment> = []
     preview_loading: bool = false
+    preview_debounce_ticks: u64 = 0
 
     // Article view state
     article: Option<ArticleText> = .None
+    article_error: str = ""
     article_scroll: u64 = 0
     article_search: str = ""
     inline_images: bool = true
@@ -81,20 +108,36 @@ pub struct App {
 
     // In-memory LRU caches (bounded Map)
     story_cache: Map<str, Vec<Story>> = Map.new()
+    story_cache_ticks: Map<str, u64> = Map.new()
+    prefetched_pages: Set<str> = Set.new()
     detail_cache: Map<str, StoryDetail> = Map.new()
     article_cache: Map<str, ArticleText> = Map.new()
 
     // Request tracking & loading flags
     next_req_id: u64 = 1
     stories_req_id: u64 = 0
+    bg_refresh_req_id: u64 = 0
     detail_req_id: u64 = 0
     preview_req_id: u64 = 0
     article_req_id: u64 = 0
     search_req_id: u64 = 0
     loading_stories: bool = false
+    background_refreshing: bool = false
+    pending_refresh: bool = false
     loading_detail: bool = false
     loading_article: bool = false
     loading_search: bool = false
+
+    // Background task & telemetry flags
+    background_tasks: bool = false
+    profiling: bool = false
+    frame_count: u64 = 0
+    last_load_ms: Option<u64> = .None
+    state_dirty: bool = false
+    tick_count: u64 = 0
+    autosave_ticks: u64 = 0
+    keepalive_ticks: u64 = 0
+    tab_refresh_ticks: u64 = 0
 
     // Status & toast
     status_kind: StatusKind = .Info
@@ -122,8 +165,8 @@ pub fn App.new(cfg: UserConfig, persisted: PersistedState) -> App {
     }
 
     let density = persisted.density
-    if !cfg.density.is_empty() {
-        let lower_d = std.text.lower(cfg.density)
+    if cfg.density_explicit || !cfg.density.is_empty() {
+        let lower_d = std.text.lower(cfg.density.trim())
         if lower_d == "cozy" {
             density = .Cozy
         } else if lower_d == "compact" {
@@ -131,11 +174,45 @@ pub fn App.new(cfg: UserConfig, persisted: PersistedState) -> App {
         }
     }
 
-    let feed = Feed.Hottest
+    let split_pane = if cfg.split_pane_explicit {
+        cfg.split_pane
+    } else {
+        persisted.split_pane || cfg.split_pane
+    }
+
+    let nav_mode = persisted.nav_mode
+    if !cfg.nav_mode.is_empty() {
+        let nm = std.text.lower(cfg.nav_mode.trim())
+        if nm == "infinite" {
+            nav_mode = .Infinite
+        } else if nm == "paged" {
+            nav_mode = .Paged
+        }
+    }
+
+    let keymap = if !cfg.keymap.is_empty() {
+        KeymapPreset.from_name(cfg.keymap) ?? KeymapPreset.Vim
+    } else {
+        KeymapPreset.Vim
+    }
+
+    let feed = if cfg.restore_feed_page { persisted.feed } else { Feed.Hottest }
     if !cfg.default_feed.is_empty() {
         if Feed.from_name(cfg.default_feed) is .Some(f) {
             feed = f
         }
+    }
+    let page = if cfg.restore_feed_page {
+        if persisted.page == 0 { 1 } else { persisted.page }
+    } else if cfg.startup_page > 0 {
+        cfg.startup_page
+    } else {
+        1
+    }
+
+    let inline_images = match cfg.images {
+        .Some(v) => v
+        .None => persisted.inline_images
     }
 
     let read_keys: Set<str> = Set.new()
@@ -147,27 +224,82 @@ pub fn App.new(cfg: UserConfig, persisted: PersistedState) -> App {
         }
     }
 
+    let recent_limit = std.num.min<u64>(persisted.recent_story_keys.len(), APP_MAX_RECENT_KEYS)
+    let recent_story_keys = persisted.recent_story_keys.slice(0, recent_limit)
+
+    let has_restore = !persisted.selected_story.is_empty() || persisted.selected > 0
+    let status_kind: StatusKind = if cfg.warnings.is_empty() { .Info } else { .Warn }
+    let status_msg: str = if cfg.warnings.is_empty() {
+        "Ready"
+    } else {
+        std.text.join(cfg.warnings, " | ")
+    }
+
     App {
+        keymap: keymap
         feed: feed
+        page: page
         density: density
-        nav_mode: persisted.nav_mode
-        split_pane: persisted.split_pane || cfg.split_pane
+        nav_mode: nav_mode
+        split_pane: split_pane
         hide_read: persisted.hide_read
         high_contrast: persisted.high_contrast || cfg.high_contrast
-        inline_images: persisted.inline_images
+        inline_images: inline_images
+        prefetch_max_pages: std.num.clamp<u64>(cfg.prefetch_max_pages, 1, 20)
         bookmarks: persisted.bookmarks.clone()
         read_keys: read_keys
         read_order: read_order
+        recent_story_keys: recent_story_keys
+        pending_restore_story: persisted.selected_story.clone()
+        pending_restore_idx: persisted.selected
+        has_pending_restore: has_restore
+        startup_warnings: cfg.warnings.clone()
         theme: theme
         theme_before_picker: theme
         theme_picker_idx: theme.index()
+        status_kind: status_kind
+        status_msg: status_msg
         rss_feeds: cfg.feeds.clone()
     }
 }
 
+/// Enables automatic background prefetch, disk-cache persistence, keepalive,
+/// and periodic dirty autosave (enabled by `main.blood`, off by default in unit tests).
+pub fn App.enable_background_tasks(mut app: App) {
+    app.background_tasks = true
+}
+
+/// Seeds a story page loaded from disk cache into the in-memory TTL cache.
+pub fn App.seed_disk_stories(mut app: App, feed: Feed, page: u64, stories: Vec<Story>, age_secs: u64) {
+    if stories.is_empty() { return }
+    let ck = app_story_cache_key(feed, page)
+    app_cache_put_stories(mut app.story_cache, ck.clone(), stories.clone())
+    let age_ticks = age_secs * 8
+    let stamp = if app.tick_count >= age_ticks { app.tick_count - age_ticks } else { 0 }
+    let effective_stamp = if age_secs < 60 {
+        app.tick_count
+    } else if age_secs < 300 {
+        if app.tick_count > APP_FRESH_TICKS { app.tick_count - APP_FRESH_TICKS - 1 } else { 0 }
+    } else {
+        stamp
+    }
+    app.story_cache_ticks.insert(move ck, effective_stamp)
+}
+
+/// Seeds a story detail loaded from disk cache into memory.
+pub fn App.seed_disk_detail(mut app: App, story_key: str, detail: StoryDetail) {
+    app_cache_put_detail(mut app.detail_cache, story_key.clone(), detail.clone())
+}
+
 pub fn App.start_initial_load(mut app: App) -> Vec<Effect> {
     let f = app.feed
-    app_start_fetch_stories(mut app, f, 1, false, false)
+    let p = if app.page == 0 { 1 } else { app.page }
+    let fx = app_start_fetch_stories(mut app, f, p, false, false)
+    if !app.startup_warnings.is_empty() {
+        app.status_kind = .Warn
+        app.status_msg = std.text.join(app.startup_warnings, " | ")
+    }
+    fx
 }
 
 pub fn App.is_read(app: App, key: str) -> bool {
@@ -203,7 +335,18 @@ pub fn App.mark_read(mut app: App, key: str) {
 }
 
 pub fn App.to_persisted_state(app: App) -> PersistedState {
+    let selected_story_key = if app.list_source == .Feed {
+        let vis = app.visible_stories()
+        if app.selected < vis.len() { vis[app.selected].key() } else { "" }
+    } else {
+        ""
+    }
     PersistedState {
+        feed: app.feed
+        page: if app.page == 0 { 1 } else { app.page }
+        selected: app.selected
+        selected_story: selected_story_key
+        recent_story_keys: app.recent_story_keys.clone()
         theme: app.theme
         density: app.density
         nav_mode: app.nav_mode
@@ -325,21 +468,24 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
         .SelectTab { idx } => {
             let .Some(f) = Feed.from_tab_index(idx) else { return [] }
             app.view = .List
-            app_start_fetch_stories(mut app, f, 1, false, false)
+            app.state_dirty = true
+            app_switch_feed(mut app, f)
         }
         .ToggleBookmarks => {
+            app.state_dirty = true
             app_toggle_bookmarks(mut app)
         }
         .ClickStory { idx } => {
             let vis = app.visible_stories()
             if idx >= vis.len() { return [] }
+            app.state_dirty = true
             if app.selected == idx {
-                app_open_comments_for_story(mut app, vis[idx].clone(), false)
+                app_open_story_default(mut app, vis[idx].clone())
             } else {
                 app.selected = idx
                 app_sync_list_scroll(mut app)
                 let effects: Vec<Effect> = []
-                app_maybe_trigger_preview(mut app, mut effects)
+                app_schedule_preview_debounced(mut app, mut effects)
                 effects
             }
         }
@@ -369,7 +515,13 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
         .StoriesLoaded { req_id, feed, page, append, stories } => {
             if req_id != app.stories_req_id { return [] }
             app.loading_stories = false
-            app_cache_put_stories(mut app.story_cache, app_story_cache_key(feed, page), stories.clone())
+            let ck = app_story_cache_key(feed, page)
+            app_cache_put_stories(mut app.story_cache, ck.clone(), stories.clone())
+            app.story_cache_ticks.insert(move ck, app.tick_count)
+            let effects: Vec<Effect> = []
+            if app.background_tasks {
+                effects.push(Effect.SaveDiskStories { feed, page, stories: stories.clone() })
+            }
             if append {
                 let seen: Set<str> = Set.new()
                 for existing in app.stories {
@@ -390,17 +542,95 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
                 app.selected = 0
                 app.list_scroll = 0
             }
+            app_apply_pending_restore(mut app)
             app_clamp_selection(mut app)
+            app_save_current_feed_state(mut app)
             let count = app.stories.len()
-            app_set_status(mut app, .Info, "${feed.label()} — $count stories (p.$page)")
-            let effects: Vec<Effect> = []
+            if app.startup_warnings.is_empty() {
+                app_set_status(mut app, .Info, "${feed.label()} — $count stories (p.$page)")
+            }
+            if app.pending_refresh {
+                app.pending_refresh = false
+                let pf = app.feed
+                let pp = app.page
+                return app_start_fetch_stories(mut app, pf, pp, false, true)
+            }
+            app_maybe_prefetch_next(mut app, feed, page, mut effects)
             app_maybe_trigger_preview(mut app, mut effects)
             effects
+        }
+        .StoriesLoadedFallback { req_id, feed, requested_page, resolved_page, append, stories } => {
+            if req_id != app.stories_req_id { return [] }
+            app.loading_stories = false
+            let ck = app_story_cache_key(feed, resolved_page)
+            app_cache_put_stories(mut app.story_cache, ck.clone(), stories.clone())
+            app.story_cache_ticks.insert(move ck, app.tick_count)
+            let effects: Vec<Effect> = []
+            if app.background_tasks {
+                effects.push(Effect.SaveDiskStories { feed, page: resolved_page, stories: stories.clone() })
+            }
+            if !append {
+                app.stories = stories
+                app.feed = feed
+                app.page = resolved_page
+                app.selected = 0
+                app.list_scroll = 0
+            } else {
+                app.page = resolved_page
+            }
+            app_apply_pending_restore(mut app)
+            app_clamp_selection(mut app)
+            app_save_current_feed_state(mut app)
+            let count = app.stories.len()
+            app_set_status(mut app, .Info, "Page $requested_page unavailable; loaded page $resolved_page ($count stories)")
+            app_maybe_trigger_preview(mut app, mut effects)
+            effects
+        }
+        .StoriesPrefetched { feed, page, stories } => {
+            if stories.is_empty() { return [] }
+            let ck = app_story_cache_key(feed, page)
+            app_cache_put_stories(mut app.story_cache, ck.clone(), stories.clone())
+            app.story_cache_ticks.insert(move ck, app.tick_count)
+            if app.background_tasks {
+                return [Effect.SaveDiskStories { feed, page, stories }]
+            }
+            []
+        }
+        .StoriesBgRefreshed { req_id, feed, page, stories } => {
+            if req_id != app.bg_refresh_req_id { return [] }
+            app.background_refreshing = false
+            if stories.is_empty() { return [] }
+            let ck = app_story_cache_key(feed, page)
+            app_cache_put_stories(mut app.story_cache, ck.clone(), stories.clone())
+            app.story_cache_ticks.insert(move ck, app.tick_count)
+            if app.background_tasks {
+                return [Effect.SaveDiskStories { feed, page, stories }]
+            }
+            []
         }
         .StoriesFailed { req_id, feed, page, error } => {
             if req_id != app.stories_req_id { return [] }
             app.loading_stories = false
             app_set_status(mut app, .Error, "Failed to load ${feed.label()} p.$page: $error")
+            if app.pending_refresh {
+                app.pending_refresh = false
+                let pf = app.feed
+                let pp = app.page
+                return app_start_fetch_stories(mut app, pf, pp, false, true)
+            }
+            []
+        }
+        .DetailPartial { req_id, story_key, detail, elapsed_ms } => {
+            let _ = story_key
+            if req_id != app.detail_req_id { return [] }
+            app.comments = detail.comments
+            let vis = app.visible_comment_indices()
+            if app.comment_selected >= vis.len() && !vis.is_empty() {
+                app.comment_selected = vis.len() - 1
+            }
+            app.last_load_ms = .Some(elapsed_ms)
+            let count = app.comments.len()
+            app_set_status(mut app, .Loading, "$count comments (loading more...)")
             []
         }
         .DetailLoaded { req_id, story_key, preview, detail } => {
@@ -416,11 +646,17 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
                 if req_id != app.detail_req_id { return [] }
                 app_cache_put_detail(mut app.detail_cache, story_key.clone(), detail.clone())
                 app.loading_detail = false
-                app.comments = detail.comments
+                app.comments = detail.comments.clone()
                 app.comment_selected = 0
                 app.comment_scroll = 0
                 let count = app.comments.len()
+                app_record_recent_story(mut app, story_key.clone())
                 app_set_status(mut app, .Info, "$count comments")
+                if app.background_tasks {
+                    if app.active_story is .Some(st) {
+                        return [Effect.SaveDiskDetail { feed: st.feed, short_id: st.short_id.clone(), detail }]
+                    }
+                }
                 []
             }
         }
@@ -440,6 +676,7 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
         .ArticleLoaded { req_id, story_key, article } => {
             if req_id != app.article_req_id { return [] }
             app.loading_article = false
+            app.article_error = ""
             app_cache_put_article(mut app.article_cache, story_key.clone(), article.clone())
             let wc = article.word_count
             let mins = article.read_mins
@@ -458,6 +695,8 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
             let _ = story_key
             if req_id != app.article_req_id { return [] }
             app.loading_article = false
+            app.article = .None
+            app.article_error = error.clone()
             app_set_status(mut app, .Error, "Failed to load article: $error")
             []
         }
@@ -499,11 +738,16 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
             app_set_status(mut app, .Error, "Search \"$query\" failed: $error")
             []
         }
+        .RecordLoadTiming { ms } => {
+            app.last_load_ms = .Some(ms)
+            []
+        }
         .ActionToast { text, is_error } => {
             app_set_toast(mut app, text, is_error)
             []
         }
         .Tick => {
+            app.tick_count += 1
             app.spinner_frame += 1
             if app.toast_ticks > 0 {
                 app.toast_ticks -= 1
@@ -512,7 +756,55 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
                     app.toast_is_error = false
                 }
             }
-            []
+            let effects: Vec<Effect> = []
+            if app.preview_debounce_ticks > 0 {
+                app.preview_debounce_ticks -= 1
+                if app.preview_debounce_ticks == 0 {
+                    app_maybe_trigger_preview(mut app, mut effects)
+                }
+            }
+            if app.background_tasks {
+                app.autosave_ticks += 1
+                if app.state_dirty && app.autosave_ticks >= APP_AUTOSAVE_TICKS {
+                    app.autosave_ticks = 0
+                    app.state_dirty = false
+                    effects.push(app_make_save_effect(app))
+                }
+                app.keepalive_ticks += 1
+                if app.keepalive_ticks >= APP_KEEPALIVE_TICKS {
+                    app.keepalive_ticks = 0
+                    if app.nav_mode == .Paged && app.list_source == .Feed && !app.loading_stories && !app.background_refreshing && !app.stories.is_empty() && app.feed != .All {
+                        let req_id = app_alloc_req_id(mut app)
+                        app.bg_refresh_req_id = req_id
+                        app.background_refreshing = true
+                        effects.push(Effect.BgRefreshStories {
+                            req_id: req_id
+                            feed: app.feed
+                            page: app.page
+                            rss_feeds: app.rss_feeds.clone()
+                        })
+                    }
+                }
+                app.tab_refresh_ticks += 1
+                if app.tab_refresh_ticks >= APP_TAB_REFRESH_TICKS {
+                    app.tab_refresh_ticks = 0
+                    if !app.loading_stories {
+                        let tab_feeds: [Feed; 4] = [.Hottest, .Newest, .HnTop, .HnNew]
+                        for tf in tab_feeds {
+                            if tf == app.feed { continue }
+                            if !app_is_cache_fresh(app, tf, 1) {
+                                effects.push(Effect.PrefetchStories {
+                                    feed: tf
+                                    page: 1
+                                    rss_feeds: app.rss_feeds.clone()
+                                })
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            effects
         }
     }
 }
@@ -559,6 +851,38 @@ pub fn App.handle_key(mut app: App, code: u32, mods: u8) -> Vec<Effect> {
             app.overlay = .ThemePicker
             return []
         }
+        if code == 112 {
+            // 'p' - toggle profiling telemetry in status line
+            app.profiling = !app.profiling
+            let msg = if app.profiling { "Profiling mode enabled" } else { "Profiling mode disabled" }
+            app_set_status(mut app, .Info, msg)
+            return []
+        }
+        if code == 111 && app.view != .List {
+            // Global 'o' in Comments/Article opens original story/article URL
+            let u = if app.view == .Article {
+                app_article_or_story_url(app)
+            } else {
+                match app.active_story {
+                    .Some(st) => st.target_url()
+                    .None => ""
+                }
+            }
+            if !u.is_empty() {
+                return [Effect.OpenBrowser { url: u }]
+            }
+            return []
+        }
+        if code == 98 && app.view != .List {
+            // Global 'b' in Comments/Article opens comments thread URL
+            if app.active_story is .Some(st) {
+                if !st.comments_url.is_empty() {
+                    return [Effect.OpenBrowser { url: st.comments_url.clone() }]
+                }
+                app_set_status(mut app, .Warn, "No comments thread for this story; press o to open in browser")
+            }
+            return []
+        }
         if code == 89 {
             // 'Y' - copy original news story URL
             if app.selected_story() is .Some(story) {
@@ -575,6 +899,7 @@ pub fn App.handle_key(mut app: App, code: u32, mods: u8) -> Vec<Effect> {
                 .Paged => .Infinite
                 .Infinite => .Paged
             }
+            app.state_dirty = true
             let label = match app.nav_mode {
                 .Paged => "Paged"
                 .Infinite => "Infinite"
@@ -643,16 +968,20 @@ pub fn App.handle_scroll(mut app: App, input: ScrollInput) -> Vec<Effect> {
             }
             let vis = app.visible_stories()
             if vis.is_empty() { return [] }
-            if down {
-                if app.selected + 1 < vis.len() {
-                    app.selected += 1
-                }
+            app.selected = if down {
+                if app.selected + 1 < vis.len() { app.selected + 1 } else { app.selected }
             } else if app.selected > 0 {
-                app.selected -= 1
+                app.selected - 1
+            } else {
+                0
             }
+            app.state_dirty = true
             app_sync_list_scroll(mut app)
             let effects: Vec<Effect> = []
-            app_maybe_trigger_preview(mut app, mut effects)
+            app_schedule_preview_debounced(mut app, mut effects)
+            if down {
+                app_maybe_preload_infinite(mut app, mut effects)
+            }
             effects
         }
         .Comments => {
@@ -770,7 +1099,7 @@ priv fn app_handle_overlay_key(mut app: App, code: u32) -> Vec<Effect> {
             []
         }
         .ThemePicker => {
-            if code == 106 || code == terminal.KEY_DOWN || code == 84 {
+            if code == 106 || code == terminal.KEY_DOWN || code == 84 || code == terminal.KEY_TAB {
                 app.theme_picker_idx = (app.theme_picker_idx + 1) % 10
                 app.theme = ThemeId.from_index(app.theme_picker_idx)
                 return []
@@ -785,13 +1114,18 @@ priv fn app_handle_overlay_key(mut app: App, code: u32) -> Vec<Effect> {
                 app.theme = th
                 app.theme_before_picker = th
                 app.overlay = .None
+                app.state_dirty = true
                 app_set_toast(mut app, "Theme: ${th.display_name()}", false)
                 return [app_make_save_effect(app)]
             }
-            if code == terminal.KEY_ESCAPE || code == 113 {
+            if code == terminal.KEY_ESCAPE || code == terminal.KEY_BACKSPACE || code == 8 {
                 app.theme = app.theme_before_picker
                 app.theme_picker_idx = app.theme.index()
                 app.overlay = .None
+                return []
+            }
+            if code == 113 {
+                app.quit = true
                 return []
             }
             []
@@ -838,23 +1172,31 @@ priv fn app_handle_overlay_key(mut app: App, code: u32) -> Vec<Effect> {
                 app.overlay = .None
                 return []
             }
-            if code == terminal.KEY_ESCAPE || code == 113 {
+            if code == terminal.KEY_ESCAPE || code == terminal.KEY_BACKSPACE || code == 8 || code == 76 {
                 app.overlay = .None
+                return []
+            }
+            if code == 113 {
+                app.quit = true
                 return []
             }
             []
         }
         .ImageLightbox => {
-            if code == 105 || code == terminal.KEY_ESCAPE || code == 113 {
-                // 'i', Esc, 'q'
+            if code == 105 || code == terminal.KEY_ESCAPE || code == terminal.KEY_BACKSPACE || code == 8 {
+                // 'i', Esc, Backspace
                 app.overlay = .None
                 return []
             }
-            if code == 104 || code == terminal.KEY_LEFT || code == 107 || code == terminal.KEY_UP {
+            if code == 113 {
+                app.quit = true
+                return []
+            }
+            if code == 104 || code == terminal.KEY_LEFT || code == 107 || code == terminal.KEY_UP || code == 91 {
                 app_step_lightbox(mut app, false)
                 return []
             }
-            if code == 108 || code == terminal.KEY_RIGHT || code == 106 || code == terminal.KEY_DOWN {
+            if code == 108 || code == terminal.KEY_RIGHT || code == 106 || code == terminal.KEY_DOWN || code == 93 || code == 32 {
                 app_step_lightbox(mut app, true)
                 return []
             }
@@ -883,42 +1225,50 @@ priv fn app_handle_overlay_key(mut app: App, code: u32) -> Vec<Effect> {
 }
 
 priv fn app_handle_list_key(mut app: App, code: u32, has_shift: bool) -> Vec<Effect> {
+    let vim = app.keymap == .Vim
+
     // Navigation: j/Down, k/Up, g/Home, G/End, PageDown, PageUp
-    if code == 106 || code == terminal.KEY_DOWN {
+    if (vim && code == 106) || code == terminal.KEY_DOWN {
         let vis = app.visible_stories()
         if !vis.is_empty() && app.selected + 1 < vis.len() {
             app.selected += 1
+            app.state_dirty = true
             app_sync_list_scroll(mut app)
             let effects: Vec<Effect> = []
-            app_maybe_trigger_preview(mut app, mut effects)
+            app_schedule_preview_debounced(mut app, mut effects)
+            app_maybe_preload_infinite(mut app, mut effects)
             return effects
         }
         return []
     }
-    if code == 107 || code == terminal.KEY_UP {
+    if (vim && code == 107) || code == terminal.KEY_UP {
         if app.selected > 0 {
             app.selected -= 1
+            app.state_dirty = true
             app_sync_list_scroll(mut app)
             let effects: Vec<Effect> = []
-            app_maybe_trigger_preview(mut app, mut effects)
+            app_schedule_preview_debounced(mut app, mut effects)
             return effects
         }
         return []
     }
-    if code == 103 || code == terminal.KEY_HOME {
+    if (vim && code == 103) || code == terminal.KEY_HOME {
         app.selected = 0
         app.list_scroll = 0
+        app.state_dirty = true
         let effects: Vec<Effect> = []
-        app_maybe_trigger_preview(mut app, mut effects)
+        app_schedule_preview_debounced(mut app, mut effects)
         return effects
     }
-    if code == 71 || code == terminal.KEY_END {
+    if (vim && code == 71) || code == terminal.KEY_END {
         let vis = app.visible_stories()
         if !vis.is_empty() {
             app.selected = vis.len() - 1
+            app.state_dirty = true
             app_sync_list_scroll(mut app)
             let effects: Vec<Effect> = []
-            app_maybe_trigger_preview(mut app, mut effects)
+            app_schedule_preview_debounced(mut app, mut effects)
+            app_maybe_preload_infinite(mut app, mut effects)
             return effects
         }
         return []
@@ -926,38 +1276,43 @@ priv fn app_handle_list_key(mut app: App, code: u32, has_shift: bool) -> Vec<Eff
     if code == terminal.KEY_PAGE_DOWN {
         let vis = app.visible_stories()
         if !vis.is_empty() {
-            let step = app_list_page_step(app)
+            let step = if app.nav_mode == .Infinite { 25 } else { app_list_page_step(app) }
             let next = app.selected + step
             app.selected = if next >= vis.len() { vis.len() - 1 } else { next }
+            app.state_dirty = true
             app_sync_list_scroll(mut app)
             let effects: Vec<Effect> = []
-            app_maybe_trigger_preview(mut app, mut effects)
+            app_schedule_preview_debounced(mut app, mut effects)
+            app_maybe_preload_infinite(mut app, mut effects)
             return effects
         }
         return []
     }
     if code == terminal.KEY_PAGE_UP {
-        let step = app_list_page_step(app)
+        let step = if app.nav_mode == .Infinite { 25 } else { app_list_page_step(app) }
         app.selected = if app.selected > step { app.selected - step } else { 0 }
+        app.state_dirty = true
         app_sync_list_scroll(mut app)
         let effects: Vec<Effect> = []
-        app_maybe_trigger_preview(mut app, mut effects)
+        app_schedule_preview_debounced(mut app, mut effects)
         return effects
     }
 
     // Feed tab switching: Tab / Shift+Tab / '1'..'8'
     if code == terminal.KEY_TAB {
         let next_feed = if has_shift { app.feed.prev() } else { app.feed.next() }
-        return app_start_fetch_stories(mut app, next_feed, 1, false, false)
+        app.state_dirty = true
+        return app_switch_feed(mut app, next_feed)
     }
     if code >= 49 && code <= 56 {
         let idx = (code - 49).to_u64()
         let .Some(f) = Feed.from_tab_index(idx) else { return [] }
-        return app_start_fetch_stories(mut app, f, 1, false, false)
+        app.state_dirty = true
+        return app_switch_feed(mut app, f)
     }
 
-    // Refresh: 'r'
-    if code == 114 {
+    // Refresh: 'r' or F5
+    if code == 114 || code == terminal.KEY_F1 + 4 {
         if app.list_source == .GlobalSearch && !app.search_query.is_empty() {
             let q = app.search_query.clone()
             let req_id = app_alloc_req_id(mut app)
@@ -967,6 +1322,11 @@ priv fn app_handle_list_key(mut app: App, code: u32, has_shift: bool) -> Vec<Eff
             return [Effect.SearchAlgolia { req_id: req_id, query: q }]
         }
         if app.list_source == .Feed {
+            if app.loading_stories {
+                app.pending_refresh = true
+                app_set_status(mut app, .Loading, "Refresh queued...")
+                return []
+            }
             let f = app.feed
             let p = app.page
             return app_start_fetch_stories(mut app, f, p, false, true)
@@ -974,31 +1334,48 @@ priv fn app_handle_list_key(mut app: App, code: u32, has_shift: bool) -> Vec<Eff
         return []
     }
 
-    // Paging: '[' and ']'
-    if code == 91 {
-        if app.list_source == .Feed && app.nav_mode == .Paged && app.page > 1 {
-            let f = app.feed
-            let p = app.page - 1
-            return app_start_fetch_stories(mut app, f, p, false, false)
-        }
-        return []
-    }
-    if code == 93 {
+    // Paging: '[' and ']' (Vim preset)
+    if vim && code == 91 {
         if app.list_source == .Feed {
-            let f = app.feed
-            let p = app.page + 1
-            match app.nav_mode {
-                .Paged => return app_start_fetch_stories(mut app, f, p, false, false)
-                .Infinite => return app_start_fetch_stories(mut app, f, p, true, true)
+            if app.nav_mode == .Infinite {
+                app.selected = if app.selected > 25 { app.selected - 25 } else { 0 }
+                app_sync_list_scroll(mut app)
+                return []
+            }
+            if app.page > 1 {
+                let f = app.feed
+                let p = app.page - 1
+                return app_start_fetch_stories(mut app, f, p, false, false)
             }
         }
         return []
     }
+    if vim && code == 93 {
+        if app.list_source == .Feed {
+            if app.nav_mode == .Infinite {
+                let vis = app.visible_stories()
+                if !vis.is_empty() {
+                    let next = app.selected + 25
+                    app.selected = if next >= vis.len() { vis.len() - 1 } else { next }
+                    app_sync_list_scroll(mut app)
+                    let effects: Vec<Effect> = []
+                    app_schedule_preview_debounced(mut app, mut effects)
+                    app_maybe_preload_infinite(mut app, mut effects)
+                    return effects
+                }
+                return []
+            }
+            let f = app.feed
+            let p = app.page + 1
+            return app_start_fetch_stories(mut app, f, p, false, false)
+        }
+        return []
+    }
 
-    // Open comments: Enter
+    // Open comments (or article directly for RSS): Enter
     if code == terminal.KEY_ENTER {
         if app.selected_story() is .Some(story) {
-            return app_open_comments_for_story(mut app, story, false)
+            return app_open_story_default(mut app, story)
         }
         return []
     }
@@ -1106,18 +1483,20 @@ priv fn app_handle_list_key(mut app: App, code: u32, has_shift: bool) -> Vec<Eff
 
     // Preview scroll: '{' and '}'
     if code == 123 {
-        if app.preview_scroll > 0 {
-            app.preview_scroll -= 1
+        if app.preview_scroll >= 3 {
+            app.preview_scroll -= 3
+        } else {
+            app.preview_scroll = 0
         }
         return []
     }
     if code == 125 {
-        app.preview_scroll += 1
+        app.preview_scroll += 3
         return []
     }
 
-    // Local filter prompt: '/'
-    if code == 47 {
+    // Local filter prompt: '/' or F3
+    if code == 47 || code == terminal.KEY_F1 + 2 {
         app.prompt = .LocalFilter
         app.prompt_text = app.local_filter.clone()
         return []
@@ -1170,7 +1549,8 @@ priv fn app_handle_list_key(mut app: App, code: u32, has_shift: bool) -> Vec<Eff
 }
 
 priv fn app_handle_comments_key(mut app: App, code: u32) -> Vec<Effect> {
-    if code == 106 || code == terminal.KEY_DOWN {
+    let vim = app.keymap == .Vim
+    if (vim && code == 106) || code == terminal.KEY_DOWN {
         let vis = app.visible_comment_indices()
         if !vis.is_empty() && app.comment_selected + 1 < vis.len() {
             app.comment_selected += 1
@@ -1178,19 +1558,19 @@ priv fn app_handle_comments_key(mut app: App, code: u32) -> Vec<Effect> {
         }
         return []
     }
-    if code == 107 || code == terminal.KEY_UP {
+    if (vim && code == 107) || code == terminal.KEY_UP {
         if app.comment_selected > 0 {
             app.comment_selected -= 1
             app_sync_comment_scroll(mut app)
         }
         return []
     }
-    if code == 103 || code == terminal.KEY_HOME {
+    if (vim && code == 103) || code == terminal.KEY_HOME {
         app.comment_selected = 0
         app.comment_scroll = 0
         return []
     }
-    if code == 71 || code == terminal.KEY_END {
+    if (vim && code == 71) || code == terminal.KEY_END {
         let vis = app.visible_comment_indices()
         if !vis.is_empty() {
             app.comment_selected = vis.len() - 1
@@ -1198,7 +1578,7 @@ priv fn app_handle_comments_key(mut app: App, code: u32) -> Vec<Effect> {
         }
         return []
     }
-    if code == terminal.KEY_PAGE_DOWN {
+    if code == terminal.KEY_PAGE_DOWN || (vim && code == 93) {
         let vis = app.visible_comment_indices()
         if !vis.is_empty() {
             let step = app_text_page_step(app)
@@ -1208,7 +1588,7 @@ priv fn app_handle_comments_key(mut app: App, code: u32) -> Vec<Effect> {
         }
         return []
     }
-    if code == terminal.KEY_PAGE_UP {
+    if code == terminal.KEY_PAGE_UP || (vim && code == 91) {
         let step = app_text_page_step(app)
         app.comment_selected = if app.comment_selected > step { app.comment_selected - step } else { 0 }
         app_sync_comment_scroll(mut app)
@@ -1314,63 +1694,41 @@ priv fn app_handle_comments_key(mut app: App, code: u32) -> Vec<Effect> {
         return []
     }
 
-    // Search in comments: '/' and 'n'
-    if code == 47 {
+    // Search in comments: '/' / F3 and 'n' / F4
+    if code == 47 || code == terminal.KEY_F1 + 2 {
         app.prompt = .InViewSearch
         app.prompt_text = app.comment_search.clone()
         return []
     }
-    if code == 110 {
+    if code == 110 || code == terminal.KEY_F1 + 3 {
         if !app.comment_search.is_empty() {
             app_jump_comment_search(mut app, false)
         }
         return []
     }
 
-    // Toggle inline images: 'I'
-    if code == 73 {
-        app.inline_images = !app.inline_images
-        let msg = if app.inline_images { "Inline images: ON" } else { "Inline images: OFF" }
-        app_set_toast(mut app, msg, false)
-        let effects: Vec<Effect> = [app_make_save_effect(app)]
-        if app.inline_images {
-            let art_opt = app.article.clone()
-            if art_opt is .Some(art) {
-                if !art.images.is_empty() {
-                    let sk = app_current_article_story_key(app)
-                    app_queue_article_images_into(mut app, sk, art, mut effects)
-                }
-            }
-        }
-        return effects
-    }
-
-    // Open image lightbox: 'i'
-    if code == 105 {
-        let art_opt = app.article.clone()
-        if art_opt is .Some(art) {
-            if !art.images.is_empty() {
-                if app.lightbox_idx >= art.images.len() {
-                    app.lightbox_idx = 0
-                }
-                app.overlay = .ImageLightbox
-                let sk = app_current_article_story_key(app)
-                return app_queue_article_images(mut app, sk, art)
-            }
-        }
-        app_set_toast(mut app, "No images in this article", false)
-        return []
-    }
-
-    // Link picker: 'L'
+    // Link picker: 'L' (selected comment first, then entire thread + story)
     if code == 76 {
         let links: Vec<ArticleLink> = []
         if app.selected_comment() is .Some(c) {
             links = app_extract_simple_urls(c.comment_plain)
         }
         if links.is_empty() {
+            for c in app.comments {
+                let cl = app_extract_simple_urls(c.comment_plain)
+                for l in cl {
+                    if !app_links_contain_url(links, l.url) {
+                        links.push(l.clone())
+                    }
+                }
+            }
             if app.active_story is .Some(st) {
-                links = app_extract_simple_urls(st.description_plain)
+                let sl = app_extract_simple_urls(st.description_plain)
+                for l in sl {
+                    if !app_links_contain_url(links, l.url) {
+                        links.push(l.clone())
+                    }
+                }
                 let su = st.target_url()
                 if !su.is_empty() && !app_links_contain_url(links, su) {
                     links.push(ArticleLink { url: su, label: st.title.clone() })
@@ -1417,8 +1775,8 @@ priv fn app_handle_comments_key(mut app: App, code: u32) -> Vec<Effect> {
         return []
     }
 
-    // Reload comments: 'r'
-    if code == 114 {
+    // Reload comments: 'r' or F5
+    if code == 114 || code == terminal.KEY_F1 + 4 {
         if app.active_story.clone() is .Some(story) {
             return app_open_comments_for_story(mut app, story, true)
         }
@@ -1445,14 +1803,15 @@ priv fn app_handle_comments_key(mut app: App, code: u32) -> Vec<Effect> {
 }
 
 priv fn app_handle_article_key(mut app: App, code: u32) -> Vec<Effect> {
-    if code == 106 || code == terminal.KEY_DOWN {
+    let vim = app.keymap == .Vim
+    if (vim && code == 106) || code == terminal.KEY_DOWN {
         let max_s = app_article_max_scroll(app)
         if app.article_scroll < max_s {
             app.article_scroll += 1
         }
         return []
     }
-    if code == 107 || code == terminal.KEY_UP {
+    if (vim && code == 107) || code == terminal.KEY_UP {
         if app.article_scroll > 0 {
             app.article_scroll -= 1
         }
@@ -1470,22 +1829,22 @@ priv fn app_handle_article_key(mut app: App, code: u32) -> Vec<Effect> {
         app.article_scroll = if app.article_scroll > step { app.article_scroll - step } else { 0 }
         return []
     }
-    if code == 103 || code == terminal.KEY_HOME {
+    if (vim && code == 103) || code == terminal.KEY_HOME {
         app.article_scroll = 0
         return []
     }
-    if code == 71 || code == terminal.KEY_END {
+    if (vim && code == 71) || code == terminal.KEY_END {
         app.article_scroll = app_article_max_scroll(app)
         return []
     }
 
-    // Search in article: '/' and 'n'
-    if code == 47 {
+    // Search in article: '/' / F3 and 'n' / F4
+    if code == 47 || code == terminal.KEY_F1 + 2 {
         app.prompt = .InViewSearch
         app.prompt_text = app.article_search.clone()
         return []
     }
-    if code == 110 {
+    if code == 110 || code == terminal.KEY_F1 + 3 {
         if !app.article_search.is_empty() {
             app_jump_article_search(mut app, false)
         }
@@ -1548,8 +1907,8 @@ priv fn app_handle_article_key(mut app: App, code: u32) -> Vec<Effect> {
         return []
     }
 
-    // Reload article bypassing cache: 'r'
-    if code == 114 {
+    // Reload article bypassing cache: 'r' or F5
+    if code == 114 || code == terminal.KEY_F1 + 4 {
         let art_opt = app.article.clone()
         let story_opt = app.active_story.clone()
         if art_opt is .Some(art) {
@@ -1624,6 +1983,180 @@ priv fn app_story_cache_key(feed: Feed, page: u64) -> str {
     "${feed.tab_index()}:$page"
 }
 
+priv fn app_is_cache_fresh(app: App, feed: Feed, page: u64) -> bool {
+    let ck = app_story_cache_key(feed, page)
+    if !app.story_cache.contains(ck) { return false }
+    let .Some(stamp) = app.story_cache_ticks.lookup(ck) else { return true }
+    if app.tick_count < stamp { return true }
+    (app.tick_count - stamp) < APP_FRESH_TICKS
+}
+
+priv fn app_is_cache_expired(app: App, feed: Feed, page: u64) -> bool {
+    let ck = app_story_cache_key(feed, page)
+    if !app.story_cache.contains(ck) { return true }
+    let .Some(stamp) = app.story_cache_ticks.lookup(ck) else { return false }
+    if app.tick_count < stamp { return false }
+    (app.tick_count - stamp) >= APP_STALE_MAX_TICKS
+}
+
+priv fn app_save_current_feed_state(mut app: App) {
+    if app.list_source != .Feed { return }
+    let idx = app.feed.tab_index()
+    app.feed_states.insert(idx, FeedTabState {
+        stories: app.stories.clone()
+        page: app.page
+        selected: app.selected
+        list_scroll: app.list_scroll
+    })
+}
+
+priv fn app_switch_feed(mut app: App, target: Feed) -> Vec<Effect> {
+    if app.list_source != .Feed {
+        app.list_source = .Feed
+    } else if target == app.feed && !app.stories.is_empty() {
+        app_set_status(mut app, .Info, "Already on ${target.label()}")
+        return []
+    } else {
+        app_save_current_feed_state(mut app)
+    }
+
+    let tidx = target.tab_index()
+    if app.feed_states.lookup(tidx) is .Some(saved) {
+        if !saved.stories.is_empty() {
+            app.feed = target
+            app.stories = saved.stories
+            app.page = if saved.page == 0 { 1 } else { saved.page }
+            app.selected = saved.selected
+            app.list_scroll = saved.list_scroll
+            app.loading_stories = false
+            app_clamp_selection(mut app)
+            let count = app.stories.len()
+            app_set_status(mut app, .Info, "${target.label()} ($count stories)")
+            let effects: Vec<Effect> = []
+            if app.background_tasks && !app_is_cache_fresh(app, target, 1) && target != .All && !app.background_refreshing {
+                let req_id = app_alloc_req_id(mut app)
+                app.bg_refresh_req_id = req_id
+                app.background_refreshing = true
+                effects.push(Effect.BgRefreshStories {
+                    req_id: req_id
+                    feed: target
+                    page: 1
+                    rss_feeds: app.rss_feeds.clone()
+                })
+            }
+            app_maybe_trigger_preview(mut app, mut effects)
+            return effects
+        }
+    }
+
+    app_start_fetch_stories(mut app, target, 1, false, false)
+}
+
+priv fn app_open_story_default(mut app: App, story: Story) -> Vec<Effect> {
+    if story.feed.source() == .Some(.Rss) {
+        app_open_article_for_story(mut app, story, false)
+    } else {
+        app_open_comments_for_story(mut app, story, false)
+    }
+}
+
+priv fn app_apply_pending_restore(mut app: App) {
+    if !app.has_pending_restore { return }
+    app.has_pending_restore = false
+    let vis = app.visible_stories()
+    if vis.is_empty() { return }
+    if !app.pending_restore_story.is_empty() {
+        for i in 0..vis.len() {
+            if vis[i].key() == app.pending_restore_story {
+                app.selected = i
+                app_sync_list_scroll(mut app)
+                app.pending_restore_story = ""
+                return
+            }
+        }
+    }
+    app.selected = if app.pending_restore_idx < vis.len() {
+        app.pending_restore_idx
+    } else {
+        vis.len() - 1
+    }
+    app_sync_list_scroll(mut app)
+    app.pending_restore_story = ""
+}
+
+priv fn app_record_recent_story(mut app: App, key: str) {
+    if key.is_empty() { return }
+    let next: Vec<str> = [key.clone()]
+    for existing in app.recent_story_keys {
+        if existing != key && next.len() < APP_MAX_RECENT_KEYS {
+            next.push(existing.clone())
+        }
+    }
+    app.recent_story_keys = next
+}
+
+priv fn app_maybe_prefetch_next(mut app: App, feed: Feed, page: u64, mut effects: Vec<Effect>) {
+    if !app.background_tasks || feed == .All || feed == .Rss { return }
+    let next_page = page + 1
+    if next_page > app.prefetch_max_pages { return }
+    let pk = app_story_cache_key(feed, next_page)
+    if app.story_cache.contains(pk) || app.prefetched_pages.contains(pk) { return }
+    app.prefetched_pages.insert(pk)
+    effects.push(Effect.PrefetchStories {
+        feed: feed
+        page: next_page
+        rss_feeds: app.rss_feeds.clone()
+    })
+}
+
+priv fn app_maybe_preload_infinite(mut app: App, mut effects: Vec<Effect>) {
+    if app.nav_mode != .Infinite || app.list_source != .Feed || app.loading_stories {
+        return
+    }
+    if app.page >= app.prefetch_max_pages { return }
+    let vis = app.visible_stories()
+    if vis.is_empty() { return }
+    if app.selected + 10 >= vis.len() {
+        let next_page = app.page + 1
+        let f = app.feed
+        let fx = app_start_fetch_stories(mut app, f, next_page, true, true)
+        for e in move fx {
+            effects.push(move e)
+        }
+    }
+}
+
+priv fn app_schedule_preview_debounced(mut app: App, mut effects: Vec<Effect>) {
+    if !app.split_pane || app.view != .List { return }
+    let .Some(story) = app.selected_story() else {
+        app.preview_story_key = ""
+        app.preview_comments = []
+        app.preview_loading = false
+        app.preview_debounce_ticks = 0
+        return
+    }
+    let key = story.key()
+    if key == app.preview_story_key && (!app.preview_comments.is_empty() || app.preview_loading) {
+        return
+    }
+    app.preview_story_key = key.clone()
+    app.preview_scroll = 0
+    if app.detail_cache.lookup(key) is .Some(detail) {
+        app.preview_comments = detail.comments
+        app.preview_loading = false
+        app.preview_debounce_ticks = 0
+        return
+    }
+    app.preview_comments = []
+    app.preview_loading = false
+    if app.background_tasks {
+        app.preview_debounce_ticks = APP_PREVIEW_DEBOUNCE_TICKS
+    } else {
+        app.preview_debounce_ticks = 0
+        app_maybe_trigger_preview(mut app, mut effects)
+    }
+}
+
 priv fn app_toggle_bookmarks(mut app: App) -> Vec<Effect> {
     app.view = .List
     if app.list_source == .Bookmarks {
@@ -1657,9 +2190,24 @@ priv fn app_start_fetch_stories(mut app: App, feed: Feed, page: u64, append: boo
             app.list_scroll = 0
             app.loading_stories = false
             app.stories_req_id = app_alloc_req_id(mut app)
+            app_apply_pending_restore(mut app)
             app_clamp_selection(mut app)
+            app_save_current_feed_state(mut app)
             let count = app.stories.len()
-            app_set_status(mut app, .Info, "${feed.label()} (cached, $count stories)")
+            if app.startup_warnings.is_empty() {
+                app_set_status(mut app, .Info, "${feed.label()} (cached, $count stories)")
+            }
+            if app.background_tasks && !app_is_cache_fresh(app, feed, page) && feed != .All && !app.background_refreshing {
+                let bg_req = app_alloc_req_id(mut app)
+                app.bg_refresh_req_id = bg_req
+                app.background_refreshing = true
+                effects.push(Effect.BgRefreshStories {
+                    req_id: bg_req
+                    feed: feed
+                    page: page
+                    rss_feeds: app.rss_feeds.clone()
+                })
+            }
             app_maybe_trigger_preview(mut app, mut effects)
             return effects
         }
@@ -1740,6 +2288,7 @@ priv fn app_open_comments_for_story(mut app: App, story: Story, bypass_cache: bo
     }
 
     app.comments = []
+    app.comments_expected_total = if story.comment_count > 0 { story.comment_count.to_u64() } else { 0 }
     app.loading_detail = true
     let req_id = app_alloc_req_id(mut app)
     app.detail_req_id = req_id
@@ -1780,6 +2329,7 @@ priv fn app_open_article_for_story(mut app: App, story: Story, bypass_cache: boo
     }
 
     app.article = .None
+    app.article_error = ""
     app.loading_article = true
     let req_id = app_alloc_req_id(mut app)
     app.article_req_id = req_id
@@ -1817,6 +2367,7 @@ priv fn app_open_article_url(mut app: App, url: str, label: str, bypass_cache: b
     }
 
     app.article = .None
+    app.article_error = ""
     app.loading_article = true
     let req_id = app_alloc_req_id(mut app)
     app.article_req_id = req_id

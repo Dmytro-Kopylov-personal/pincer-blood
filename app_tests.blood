@@ -541,9 +541,9 @@ test "overlays click story and mouse wheel scrolling" {
     let _ = app.handle_key(119, 0) // 'w'
     assert app.split_pane == true
     let _ = app.handle_key(125, 0) // '}'
-    assert app.preview_scroll == 1
+    assert app.preview_scroll == 3
     let _ = app.handle_scroll(ScrollInput { down: true, in_preview: true })
-    assert app.preview_scroll == 4
+    assert app.preview_scroll == 6
     let _ = app.handle_key(123, 0) // '{'
     assert app.preview_scroll == 3
     let _ = app.handle_scroll(ScrollInput { down: false, in_preview: true })
@@ -928,4 +928,158 @@ test "image lightbox navigation open copy close and empty-images toast" {
     assert app.overlay == .ImageLightbox
     let _ = app.handle_key(terminal.KEY_ESCAPE, 0)
     assert app.overlay == .None
+}
+
+test "RSS Enter opens Article directly and global o/b work in Comments" {
+    let app = app_test_make_app()
+    let rss_stories: Vec<Story> = [
+        app_test_story("rss_1", "RSS Post", "https://blog.example/post", .Rss, ["rss"], "alice"),
+    ]
+    let _ = app.start_initial_load()
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: app.stories_req_id
+        feed: .Rss
+        page: 1
+        append: false
+        stories: rss_stories
+    })
+    let fx = app.handle_key(terminal.KEY_ENTER, 0)
+    assert app.view == .Article
+    assert fx.len() == 2
+
+    // Return to list, load Lobsters, open comments, verify global o/b
+    let _ = app.handle_key(terminal.KEY_ESCAPE, 0)
+    let _ = app.handle_key(50, 0) // '2' -> Hottest
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: app.stories_req_id
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+    let _ = app.handle_key(terminal.KEY_ENTER, 0)
+    assert app.view == .Comments
+    let o_fx = app.handle_key(111, 0) // global 'o'
+    assert o_fx.len() == 1
+    assert o_fx[0] is .OpenBrowser { url: "https://blood.dev/intro" }
+    let b_fx = app.handle_key(98, 0) // global 'b'
+    assert b_fx.len() == 1
+    assert b_fx[0] is .OpenBrowser { url: "https://lobste.rs/s/s1" }
+}
+
+test "plain keymap ignores vim keys while arrows and F-keys work" {
+    let app = App.new(UserConfig { keymap: "plain" }, PersistedState {})
+    assert app.keymap == .Plain
+    let _ = app.start_initial_load()
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: app.stories_req_id
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+    let _ = app.handle_key(106, 0) // 'j' ignored in Plain mode
+    assert app.selected == 0
+    let _ = app.handle_key(terminal.KEY_DOWN, 0)
+    assert app.selected == 1
+    let _ = app.handle_key(103, 0) // 'g' ignored in Plain mode
+    assert app.selected == 1
+    let _ = app.handle_key(terminal.KEY_HOME, 0)
+    assert app.selected == 0
+
+    // F3 opens LocalFilter, F5 reloads
+    let _ = app.handle_key(terminal.KEY_F1 + 2, 0)
+    assert app.prompt == .LocalFilter
+    let _ = app.handle_key(terminal.KEY_ESCAPE, 0)
+    let r_fx = app.handle_key(terminal.KEY_F1 + 4, 0)
+    assert r_fx.len() == 1
+    assert r_fx[0] is .FetchStories { .. }
+}
+
+test "per-feed state preserved profiling pending refresh partial detail and error" {
+    let app = app_test_make_app()
+    let _ = app.start_initial_load()
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: app.stories_req_id
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+    // Move selection to index 2 on Hottest, switch to HnTop, switch back -> restores index 2
+    let _ = app.handle_key(71, 0)
+    assert app.selected == 2
+    let _ = app.handle_key(52, 0) // '4' -> HnTop
+    let _ = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: app.stories_req_id
+        feed: .HnTop
+        page: 1
+        append: false
+        stories: app_test_stories(.HnTop)
+    })
+    assert app.selected == 0
+    let _ = app.handle_key(50, 0) // '2' -> Hottest
+    assert app.selected == 2
+
+    // Profiling toggle 'p' and timing record
+    let _ = app.handle_key(112, 0)
+    assert app.profiling == true
+    let _ = app.apply_msg(move Msg.RecordLoadTiming { ms: 42 })
+    assert app.last_load_ms == .Some(42)
+
+    // DetailPartial streams without clearing loading_detail
+    let _ = app.handle_key(terminal.KEY_ENTER, 0)
+    assert app.loading_detail == true
+    let _ = app.apply_msg(move Msg.DetailPartial {
+        req_id: app.detail_req_id
+        story_key: "lobsters:s3"
+        detail: StoryDetail { title: "T", comments: app_test_comments() }
+        elapsed_ms: 15
+    })
+    assert app.loading_detail == true
+    assert app.comments.len() == 5
+    assert app.last_load_ms == .Some(15)
+
+    // ArticleFailed records article_error
+    let _ = app.handle_key(97, 0) // 'a'
+    let _ = app.apply_msg(move Msg.ArticleFailed {
+        req_id: app.article_req_id
+        story_key: "lobsters:s3"
+        error: "Bot challenge"
+    })
+    assert app.loading_article == false
+    assert app.article_error == "Bot challenge"
+}
+
+test "background tasks emit prefetch disk save and debounced preview" {
+    let app = app_test_make_app()
+    app.enable_background_tasks()
+    app.split_pane = true
+    let _ = app.start_initial_load()
+    let fx = app.apply_msg(move Msg.StoriesLoaded {
+        req_id: app.stories_req_id
+        feed: .Hottest
+        page: 1
+        append: false
+        stories: app_test_stories(.Hottest)
+    })
+    let saw_disk = false
+    let saw_prefetch = false
+    for e in fx {
+        if e is .SaveDiskStories { .. } { saw_disk = true }
+        if e is .PrefetchStories { page: 2, .. } { saw_prefetch = true }
+    }
+    assert saw_disk == true
+    assert saw_prefetch == true
+
+    // Moving down in split_pane debounces preview for 3 ticks
+    let move_fx = app.handle_key(106, 0) // 'j'
+    assert move_fx.is_empty()
+    assert app.preview_debounce_ticks == 3
+    let _ = app.apply_msg(move Msg.Tick)
+    let _ = app.apply_msg(move Msg.Tick)
+    let tick3 = app.apply_msg(move Msg.Tick)
+    assert app.preview_debounce_ticks == 0
+    assert tick3.len() == 1
+    assert tick3[0] is .FetchDetail { preview: true, .. }
 }

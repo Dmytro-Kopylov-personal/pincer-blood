@@ -72,3 +72,43 @@ test "article image marker parsing" {
     assert parse_article_image_marker("[[PINCER_IMG:abc]]") == .None
     assert parse_article_image_marker("normal text") == .None
 }
+
+test "keymap preset feed aliases theme descriptions and api config clamping" {
+    assert KeymapPreset.from_name("vim") == .Some(.Vim)
+    assert KeymapPreset.from_name("default") == .Some(.Vim)
+    assert KeymapPreset.from_name("PLAIN") == .Some(.Plain)
+    assert KeymapPreset.from_name("non-vim") == .Some(.Plain)
+    assert KeymapPreset.from_name("emacs") == .None
+    assert KeymapPreset.Vim.slug() == "vim"
+    assert KeymapPreset.Plain.slug() == "plain"
+
+    assert Feed.from_name("Lobsters Hot") == .Some(.Hottest)
+    assert Feed.from_name("hn-ask") == .Some(.HnAsk)
+    assert Feed.Hottest.slug() == "hottest"
+    assert Feed.HnShow.slug() == "hn-show"
+
+    assert ThemeId.from_slug("mocha") == .Some(.Catppuccin)
+    assert ThemeId.from_slug("tokyo") == .Some(.TokyoNight)
+    assert ThemeId.from_slug("lobster") == .Some(.Pincer)
+    assert ThemeId.from_slug("ansi16") == .Some(.Ansi)
+    assert !ThemeId.Pincer.description().is_empty()
+    assert ThemeId.Ansi.description().contains("16 ANSI")
+
+    let cfg = UserConfig {
+        connect_timeout_ms: 10
+        request_timeout_ms: 50
+        retry_attempts: 99
+        retry_backoff_ms: 99_999
+        hn_comments_fetch_concurrency: 0
+        hn_progressive_initial_comments: 999
+        hn_progressive_step_comments: 1
+    }
+    let api_cfg = cfg.api_config()
+    assert api_cfg.connect_timeout_ms == 100
+    assert api_cfg.request_timeout_ms == 500
+    assert api_cfg.retry_attempts == 5
+    assert api_cfg.retry_backoff_ms == 5_000
+    assert api_cfg.hn_comments_fetch_concurrency == 1
+    assert api_cfg.hn_progressive_initial_comments == 200
+    assert api_cfg.hn_progressive_step_comments == 10
+}

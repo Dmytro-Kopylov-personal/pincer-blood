@@ -129,3 +129,20 @@ test "count_words and estimate_read_mins" {
     assert estimate_read_mins(400) == 2
     assert estimate_read_mins(401) == 3
 }
+
+test "decode_windows1252_or_utf8 preserves UTF-8 and decodes Win1252" {
+    let utf8_bytes = std.bytes.of_str("Hello — 🦀")
+    assert decode_windows1252_or_utf8(utf8_bytes.view_of()) == "Hello — 🦀"
+
+    // 0x93/0x94 curly quotes, 0x97 em-dash, 0x80 euro, 0xE9 é (invalid UTF-8)
+    let win_bytes: Vec<u8> = [0x93, 'h', 'i', 0x94, ' ', 0x97, ' ', 0x80, '5', ' ', 'c', 'a', 'f', 0xE9]
+    let decoded = decode_windows1252_or_utf8(win_bytes.view_of())
+    assert decoded == "“hi” — €5 café"
+}
+
+test "html_to_plain_text emits fenced code blocks with language hint" {
+    let html = "<pre><code class=\"language-rust\">fn main() {\n    println!(\"hi\");\n}</code></pre>"
+    let plain = html_to_plain_text(html)
+    assert plain.contains("```rust\nfn main()")
+    assert plain.contains("println!(\"hi\");\n}\n```")
+}

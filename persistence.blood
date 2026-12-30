@@ -2,11 +2,65 @@ namespace pincer
 
 pub const MAX_PERSISTED_READ_KEYS: u64 = 2000
 pub const MAX_PERSISTED_BOOKMARKS: u64 = 500
+pub const MAX_PERSISTED_RECENT_KEYS: u64 = 10
+pub const MAX_CONFIG_FILE_BYTES: u64 = 512 * 1024
+pub const MAX_STATE_FILE_BYTES: u64 = 4 * 1024 * 1024
+pub const MAX_DISK_CACHE_FILE_BYTES: u64 = 8 * 1024 * 1024
+pub const MAX_DISK_CACHE_FILES: u64 = 200
+pub const MAX_DISK_CACHE_TOTAL_BYTES: u64 = 128 * 1024 * 1024
+pub const MAX_DISK_CACHED_STORIES: u64 = 200
+pub const MAX_DISK_CACHED_COMMENTS: u64 = 250
 
 priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
     let .Some(val) = std.sys.Env.var(name) else { return .None }
     if val.is_empty() { return .None }
     .Some(val)
+}
+
+priv fn per_parse_env_bool(val: str) -> Option<bool> {
+    match std.text.lower(val.trim()) {
+        "1" | "true" | "yes" | "on" => .Some(true)
+        "0" | "false" | "no" | "off" => .Some(false)
+        _ => .None
+    }
+}
+
+priv fn per_json_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    let opt = c.opt_field(key) catch { std.json.Bad { .. } => return .None }
+    let .Some(v) = opt else { return .None }
+    (try v.as_str()).ok()
+}
+
+priv fn per_json_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    let opt = c.opt_field(key) catch { std.json.Bad { .. } => return .None }
+    let .Some(v) = opt else { return .None }
+    (try v.as_u64()).ok()
+}
+
+priv fn per_json_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    let opt = c.opt_field(key) catch { std.json.Bad { .. } => return .None }
+    let .Some(v) = opt else { return .None }
+    (try v.as_bool()).ok()
+}
+
+priv fn per_json_opt_feeds(c: std.json.Cursor, key: str) -> Vec<RssFeedSource> {
+    let out: Vec<RssFeedSource> = []
+    let opt = c.opt_field(key) catch { std.json.Bad { .. } => return out }
+    let .Some(arr) = opt else { return out }
+    let k = arr.kind() catch { std.json.Bad { .. } => return out }
+    if !(k is .Array) { return out }
+    loop {
+        let next = arr.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let ek = el.kind() catch { std.json.Bad { .. } => continue }
+        if !(ek is .Object) { continue }
+        let name = per_json_opt_str(el, "name") ?? ""
+        let url = per_json_opt_str(el, "url") ?? ""
+        if !url.trim().is_empty() {
+            out.push(RssFeedSource { name: name.trim(), url: url.trim() })
+        }
+    }
+    out
 }
 
 /// Resolve user config file path (`PINCER_CONFIG`, `$XDG_CONFIG_HOME/pincer/config.json`, or `$HOME/.config/pincer/config.json`).
@@ -37,34 +91,342 @@ pub fn state_file_path() -> Option<str> needs { std.sys.Env } {
     .None
 }
 
+/// Resolve disk cache directory path (`PINCER_CACHE`, `$XDG_CACHE_HOME/pincer`, or `$HOME/.cache/pincer`).
+pub fn cache_dir_path() -> Option<str> needs { std.sys.Env } {
+    if non_empty_env("PINCER_CACHE") is .Some(p) {
+        return .Some(p)
+    }
+    if non_empty_env("XDG_CACHE_HOME") is .Some(xdg) {
+        return .Some(std.path.join(xdg, "pincer"))
+    }
+    if non_empty_env("HOME") is .Some(home) {
+        return .Some(std.path.join(home, ".cache/pincer"))
+    }
+    .None
+}
+
+/// Parses config JSON accepting both flat `pincer-blood` fields and nested
+/// `pincer-cli` sections (`startup`, `performance`, `network`, `ui`, `keymap`, `feeds`).
+pub fn parse_config_json(raw: str, record_warnings: bool) -> UserConfig {
+    let cfg = UserConfig {}
+    let root = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let kind = root.kind() catch {
+        std.json.Bad { .. } => {
+            if record_warnings {
+                cfg.warnings.push("Config warning: malformed JSON")
+            }
+            return cfg
+        }
+    }
+    if !(kind is .Object) {
+        if record_warnings {
+            cfg.warnings.push("Config warning: expected JSON object")
+        }
+        return cfg
+    }
+
+    // Flat top-level pincer-blood fields
+    if per_json_opt_str(root, "theme") is .Some(th) {
+        cfg.theme = th
+    }
+    if per_json_opt_str(root, "default_feed") is .Some(df) {
+        cfg.default_feed = df
+    }
+    if per_json_opt_str(root, "density") is .Some(d) {
+        cfg.density_explicit = !d.trim().is_empty()
+        cfg.density = d
+    }
+    if per_json_opt_bool(root, "split_pane") is .Some(sp) {
+        cfg.split_pane = sp
+        cfg.split_pane_explicit = true
+    }
+    if per_json_opt_bool(root, "high_contrast") is .Some(hc) {
+        cfg.high_contrast = hc
+    }
+    if per_json_opt_str(root, "keymap") is .Some(km) {
+        cfg.keymap = km
+    }
+    if per_json_opt_str(root, "nav_mode") is .Some(nm) {
+        cfg.nav_mode = nm
+    }
+    if per_json_opt_bool(root, "images") is .Some(im) {
+        cfg.images = .Some(im)
+    }
+    let feeds = per_json_opt_feeds(root, "feeds")
+    if !feeds.is_empty() {
+        cfg.feeds = feeds
+    }
+
+    // Nested pincer-cli sections
+    if (root.opt_field("startup") catch { std.json.Bad { .. } => .None }) is .Some(st) {
+        if (st.kind() catch { std.json.Bad { .. } => .Null }) is .Object {
+            if per_json_opt_str(st, "feed") is .Some(f) {
+                cfg.default_feed = f
+            }
+            if per_json_opt_u64(st, "page") is .Some(pg) {
+                cfg.startup_page = std.num.clamp<u64>(pg, 1, 1_000)
+            }
+            if per_json_opt_bool(st, "restore_feed_page") is .Some(rfp) {
+                cfg.restore_feed_page = rfp
+            }
+            if per_json_opt_str(st, "nav_mode") is .Some(nm) {
+                cfg.nav_mode = nm
+            }
+        }
+    }
+
+    if (root.opt_field("performance") catch { std.json.Bad { .. } => .None }) is .Some(pf) {
+        if (pf.kind() catch { std.json.Bad { .. } => .Null }) is .Object {
+            if per_json_opt_u64(pf, "prefetch_max_pages") is .Some(v) {
+                cfg.prefetch_max_pages = std.num.clamp<u64>(v, 1, 20)
+            }
+            if per_json_opt_u64(pf, "hn_progressive_initial_comments") is .Some(v) {
+                cfg.hn_progressive_initial_comments = std.num.clamp<u64>(v, 1, 200)
+            }
+            if per_json_opt_u64(pf, "hn_progressive_step_comments") is .Some(v) {
+                cfg.hn_progressive_step_comments = std.num.clamp<u64>(v, 10, 200)
+            }
+            if per_json_opt_u64(pf, "hn_comments_fetch_concurrency") is .Some(v) {
+                cfg.hn_comments_fetch_concurrency = std.num.clamp<u64>(v, 1, 24)
+            }
+        }
+    }
+
+    if (root.opt_field("network") catch { std.json.Bad { .. } => .None }) is .Some(nw) {
+        if (nw.kind() catch { std.json.Bad { .. } => .Null }) is .Object {
+            if per_json_opt_u64(nw, "connect_timeout_ms") is .Some(v) {
+                cfg.connect_timeout_ms = std.num.clamp<u64>(v, 100, 30_000)
+            }
+            if per_json_opt_u64(nw, "request_timeout_ms") is .Some(v) {
+                cfg.request_timeout_ms = std.num.clamp<u64>(v, 500, 60_000)
+            }
+            if per_json_opt_u64(nw, "retry_attempts") is .Some(v) {
+                cfg.retry_attempts = std.num.clamp<u64>(v, 1, 5)
+            }
+            if per_json_opt_u64(nw, "retry_backoff_ms") is .Some(v) {
+                cfg.retry_backoff_ms = std.num.min<u64>(v, 5_000)
+            }
+        }
+    }
+
+    if (root.opt_field("ui") catch { std.json.Bad { .. } => .None }) is .Some(u) {
+        if (u.kind() catch { std.json.Bad { .. } => .Null }) is .Object {
+            if per_json_opt_bool(u, "high_contrast") is .Some(hc) {
+                cfg.high_contrast = hc
+            }
+            if per_json_opt_str(u, "theme") is .Some(th) {
+                cfg.theme = th
+            }
+            if per_json_opt_str(u, "density") is .Some(d) {
+                cfg.density_explicit = !d.trim().is_empty()
+                cfg.density = d
+            }
+            if per_json_opt_bool(u, "images") is .Some(im) {
+                cfg.images = .Some(im)
+            }
+            if per_json_opt_bool(u, "split_pane") is .Some(sp) {
+                cfg.split_pane = sp
+                cfg.split_pane_explicit = true
+            }
+        }
+    }
+
+    if record_warnings {
+        if !cfg.theme.trim().is_empty() && ThemeId.from_slug(cfg.theme) is .None {
+            cfg.warnings.push("Config warning: unknown theme '${cfg.theme}'")
+        }
+        if !cfg.default_feed.trim().is_empty() && Feed.from_name(cfg.default_feed) is .None {
+            cfg.warnings.push("Config warning: unknown feed '${cfg.default_feed}'")
+        }
+        if !cfg.keymap.trim().is_empty() && KeymapPreset.from_name(cfg.keymap) is .None {
+            cfg.warnings.push("Config warning: unknown keymap '${cfg.keymap}'")
+        }
+        if !cfg.nav_mode.trim().is_empty() {
+            let nm = std.text.lower(cfg.nav_mode.trim())
+            if nm != "paged" && nm != "infinite" {
+                cfg.warnings.push("Config warning: unknown nav_mode '${cfg.nav_mode}'")
+            }
+        }
+        if !cfg.density.trim().is_empty() {
+            let dn = std.text.lower(cfg.density.trim())
+            if dn != "compact" && dn != "cozy" {
+                cfg.warnings.push("Config warning: unknown density '${cfg.density}'")
+            }
+        }
+    }
+    cfg
+}
+
 /// Load user configuration from `path`, returning defaults on missing file or parse failure.
-pub fn load_config_from(path: str) -> UserConfig needs { std.sys.Fs } {
+priv fn load_config_from(path: str) -> UserConfig needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => return UserConfig {}
         std.Malformed { .. } => return UserConfig {}
     }
-    std.json.decode<UserConfig>(raw) catch {
-        std.json.Bad { .. } => UserConfig {}
+    if raw.len() > MAX_CONFIG_FILE_BYTES {
+        return UserConfig {}
+    }
+    parse_config_json(raw, false)
+}
+
+/// Load user configuration with validation warnings collected in `cfg.warnings`.
+pub fn load_config_report_from(path: str) -> UserConfig needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return UserConfig {}
+        std.Malformed { .. } => {
+            let c = UserConfig {}
+            c.warnings.push("Config warning: invalid UTF-8 in config file")
+            return c
+        }
+    }
+    if raw.len() > MAX_CONFIG_FILE_BYTES {
+        let c = UserConfig {}
+        c.warnings.push("Config warning: config file exceeds size limit")
+        return c
+    }
+    parse_config_json(raw, true)
+}
+
+priv fn per_apply_env_overrides(mut cfg: UserConfig, record_warnings: bool) needs { std.sys.Env } {
+    if non_empty_env("PINCER_KEYMAP") is .Some(v) {
+        if KeymapPreset.from_name(v) is .Some(_) {
+            cfg.keymap = v
+        } else if record_warnings {
+            cfg.warnings.push("Config warning: unknown PINCER_KEYMAP '${v}'")
+        }
+    }
+    if non_empty_env("PINCER_THEME") is .Some(v) {
+        if ThemeId.from_slug(v) is .Some(_) {
+            cfg.theme = v
+        } else if record_warnings {
+            cfg.warnings.push("Config warning: unknown PINCER_THEME '${v}'")
+        }
+    }
+    if non_empty_env("PINCER_FEED") is .Some(v) {
+        cfg.default_feed = v
+    }
+    if non_empty_env("PINCER_STARTUP_FEED") is .Some(v) {
+        if Feed.from_name(v) is .Some(_) {
+            cfg.default_feed = v
+        } else if record_warnings {
+            cfg.warnings.push("Config warning: unknown PINCER_STARTUP_FEED '${v}'")
+        }
+    }
+    if non_empty_env("PINCER_STARTUP_PAGE") is .Some(v) {
+        if (try std.num.parse_u64(v.trim())).ok() is .Some(pg) {
+            cfg.startup_page = std.num.clamp<u64>(pg, 1, 1_000)
+        } else if record_warnings {
+            cfg.warnings.push("Config warning: invalid PINCER_STARTUP_PAGE")
+        }
+    }
+    if non_empty_env("PINCER_STARTUP_RESTORE_FEED_PAGE") is .Some(v) {
+        if per_parse_env_bool(v) is .Some(b) {
+            cfg.restore_feed_page = b
+        } else if record_warnings {
+            cfg.warnings.push("Config warning: invalid PINCER_STARTUP_RESTORE_FEED_PAGE")
+        }
+    }
+    if non_empty_env("PINCER_HIGH_CONTRAST") is .Some(v) {
+        if per_parse_env_bool(v) is .Some(b) {
+            cfg.high_contrast = b
+        } else if record_warnings {
+            cfg.warnings.push("Config warning: invalid PINCER_HIGH_CONTRAST")
+        }
+    }
+    if non_empty_env("PINCER_DENSITY") is .Some(v) {
+        let low = std.text.lower(v.trim())
+        if low == "compact" || low == "cozy" {
+            cfg.density = low
+            cfg.density_explicit = true
+        } else if record_warnings {
+            cfg.warnings.push("Config warning: unknown PINCER_DENSITY '${v}'")
+        }
+    }
+    if non_empty_env("PINCER_IMAGES") is .Some(v) {
+        if per_parse_env_bool(v) is .Some(b) {
+            cfg.images = .Some(b)
+        } else if record_warnings {
+            cfg.warnings.push("Config warning: invalid PINCER_IMAGES")
+        }
+    }
+    if non_empty_env("PINCER_SPLIT_PANE") is .Some(v) {
+        if per_parse_env_bool(v) is .Some(b) {
+            cfg.split_pane = b
+            cfg.split_pane_explicit = true
+        } else if record_warnings {
+            cfg.warnings.push("Config warning: invalid PINCER_SPLIT_PANE")
+        }
+    }
+    if non_empty_env("PINCER_PREFETCH_MAX_PAGES") is .Some(v) {
+        if (try std.num.parse_u64(v.trim())).ok() is .Some(n) {
+            cfg.prefetch_max_pages = std.num.clamp<u64>(n, 1, 20)
+        }
+    }
+    if non_empty_env("PINCER_HN_PROGRESSIVE_INITIAL_COMMENTS") is .Some(v) {
+        if (try std.num.parse_u64(v.trim())).ok() is .Some(n) {
+            cfg.hn_progressive_initial_comments = std.num.clamp<u64>(n, 1, 200)
+        }
+    }
+    if non_empty_env("PINCER_HN_PROGRESSIVE_STEP_COMMENTS") is .Some(v) {
+        if (try std.num.parse_u64(v.trim())).ok() is .Some(n) {
+            cfg.hn_progressive_step_comments = std.num.clamp<u64>(n, 10, 200)
+        }
+    }
+    if non_empty_env("PINCER_HN_COMMENTS_FETCH_CONCURRENCY") is .Some(v) {
+        if (try std.num.parse_u64(v.trim())).ok() is .Some(n) {
+            cfg.hn_comments_fetch_concurrency = std.num.clamp<u64>(n, 1, 24)
+        }
+    }
+    if non_empty_env("PINCER_HTTP_CONNECT_TIMEOUT_MS") is .Some(v) {
+        if (try std.num.parse_u64(v.trim())).ok() is .Some(n) {
+            cfg.connect_timeout_ms = std.num.clamp<u64>(n, 100, 30_000)
+        }
+    }
+    if non_empty_env("PINCER_HTTP_REQUEST_TIMEOUT_MS") is .Some(v) {
+        if (try std.num.parse_u64(v.trim())).ok() is .Some(n) {
+            cfg.request_timeout_ms = std.num.clamp<u64>(n, 500, 60_000)
+        }
+    }
+    if non_empty_env("PINCER_HTTP_RETRY_ATTEMPTS") is .Some(v) {
+        if (try std.num.parse_u64(v.trim())).ok() is .Some(n) {
+            cfg.retry_attempts = std.num.clamp<u64>(n, 1, 5)
+        }
+    }
+    if non_empty_env("PINCER_HTTP_RETRY_BACKOFF_MS") is .Some(v) {
+        if (try std.num.parse_u64(v.trim())).ok() is .Some(n) {
+            cfg.retry_backoff_ms = std.num.min<u64>(n, 5_000)
+        }
+    }
+    if cfg.request_timeout_ms < cfg.connect_timeout_ms {
+        cfg.request_timeout_ms = cfg.connect_timeout_ms
     }
 }
 
-/// Load user configuration from `config_file_path()` and apply environment overrides.
-pub fn load_config() -> UserConfig needs { std.sys.Fs, std.sys.Env } {
-    let cfg = match config_file_path() {
-        .Some(path) => load_config_from(path)
-        .None => UserConfig {}
-    }
-    if non_empty_env("PINCER_THEME") is .Some(theme) {
-        cfg.theme = theme
-    }
-    if non_empty_env("PINCER_FEED") is .Some(feed) {
-        cfg.default_feed = feed
-    }
-    if non_empty_env("PINCER_HIGH_CONTRAST") is .Some(hc) {
-        if hc == "1" || hc == "true" {
-            cfg.high_contrast = true
+priv fn resolve_existing_config_path() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if config_file_path() is .Some(path) {
+        if (try std.sys.Fs.exists(path)).ok() ?? false {
+            return .Some(path)
         }
     }
+    if non_empty_env("PINCER_CONFIG").is_none() && non_empty_env("XDG_CONFIG_HOME").is_none() {
+        if non_empty_env("HOME") is .Some(home) {
+            let legacy = std.path.join(home, ".config/pincer-cli/config.json")
+            if (try std.sys.Fs.exists(legacy)).ok() ?? false {
+                return .Some(legacy)
+            }
+        }
+    }
+    .None
+}
+
+/// Load user configuration from `config_file_path()` (falling back to legacy
+/// `~/.config/pincer-cli/config.json`) and apply environment overrides.
+pub fn load_config() -> UserConfig needs { std.sys.Fs, std.sys.Env } {
+    let cfg = match resolve_existing_config_path() {
+        .Some(path) => load_config_report_from(path)
+        .None => UserConfig {}
+    }
+    per_apply_env_overrides(mut cfg, true)
     cfg
 }
 
@@ -73,6 +435,9 @@ pub fn load_state_from(path: str) -> PersistedState needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => return PersistedState {}
         std.Malformed { .. } => return PersistedState {}
+    }
+    if raw.len() > MAX_STATE_FILE_BYTES {
+        return PersistedState {}
     }
     std.json.decode<PersistedState>(raw) catch {
         std.json.Bad { .. } => PersistedState {}
@@ -87,8 +452,9 @@ pub fn load_state() -> PersistedState needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-/// Return a clamped copy where `read_keys` keeps at most the last `MAX_PERSISTED_READ_KEYS` items
-/// and `bookmarks` keeps at most the last `MAX_PERSISTED_BOOKMARKS` items.
+/// Return a clamped copy keeping at most the latest `MAX_PERSISTED_READ_KEYS`
+/// read keys, `MAX_PERSISTED_BOOKMARKS` bookmarks, and `MAX_PERSISTED_RECENT_KEYS`
+/// recent story keys (newest first).
 pub fn clamp_persisted_state(state: PersistedState) -> PersistedState {
     let rk_len = state.read_keys.len()
     let rk_start = if rk_len > MAX_PERSISTED_READ_KEYS { rk_len - MAX_PERSISTED_READ_KEYS } else { 0 }
@@ -98,19 +464,29 @@ pub fn clamp_persisted_state(state: PersistedState) -> PersistedState {
     let bm_start = if bm_len > MAX_PERSISTED_BOOKMARKS { bm_len - MAX_PERSISTED_BOOKMARKS } else { 0 }
     let bookmarks = state.bookmarks.slice(bm_start, bm_len)
 
+    let rec_len = state.recent_story_keys.len()
+    let rec_end = if rec_len > MAX_PERSISTED_RECENT_KEYS { MAX_PERSISTED_RECENT_KEYS } else { rec_len }
+    let recent_story_keys = state.recent_story_keys.slice(0, rec_end)
+
     PersistedState {
+        feed: state.feed
+        page: if state.page == 0 { 1 } else { state.page }
+        selected: state.selected
+        selected_story: state.selected_story.clone()
+        recent_story_keys: recent_story_keys
         theme: state.theme
         density: state.density
         nav_mode: state.nav_mode
         split_pane: state.split_pane
         hide_read: state.hide_read
         high_contrast: state.high_contrast
+        inline_images: state.inline_images
         read_keys: read_keys
         bookmarks: bookmarks
     }
 }
 
-/// Persist clamped state as pretty JSON (falling back to compact) to `path`.
+/// Persist clamped state atomically as pretty JSON (falling back to compact) to `path`.
 pub fn save_state_to(path: str, state: PersistedState) needs { std.sys.Fs } fails { std.sys.IoError } {
     let parent_res = try std.path.parent(path)
     if parent_res is .Ok(dir) {
@@ -123,12 +499,188 @@ pub fn save_state_to(path: str, state: PersistedState) needs { std.sys.Fs } fail
     let payload = std.json.format_pretty(compact) catch {
         std.json.Bad { .. } => compact
     }
-    std.sys.write_text(path, payload)?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(payload).view_of())?
 }
 
 /// Persist state to `state_file_path()` if available.
 pub fn save_state(state: PersistedState) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     if state_file_path() is .Some(path) {
         save_state_to(path, state)?
+    }
+}
+
+// --- On-Disk Story & Comment Cache ---
+
+@derive(Eq, std.Json)
+pub struct SavedDiskStories {
+    stories: Vec<Story> = []
+    cached_at_secs: u64 = 0
+}
+
+@derive(Eq, std.Json)
+pub struct SavedDiskDetail {
+    title: str = ""
+    url: str = ""
+    comments: Vec<Comment> = []
+}
+
+/// Disk path for cached story page JSON.
+pub fn disk_stories_path(cache_dir: str, feed: Feed, page: u64) -> str {
+    let slug = feed.slug()
+    std.path.join(cache_dir, "stories_${slug}_p$page.json")
+}
+
+/// Disk path for cached story detail JSON. Rejects invalid `short_id` values
+/// to prevent path traversal.
+pub fn disk_detail_path(cache_dir: str, feed: Feed, short_id: str) -> Option<str> {
+    if !is_valid_short_id(short_id) {
+        return .None
+    }
+    let source = feed.source_key()
+    .Some(std.path.join(cache_dir, "comments_${source}_$short_id.json"))
+}
+
+/// Saves a story page to disk cache atomically.
+pub fn save_disk_stories(
+    cache_dir: str,
+    feed: Feed,
+    page: u64,
+    stories: Vec<Story>,
+    cached_at_secs: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let limit = std.num.min<u64>(stories.len(), MAX_DISK_CACHED_STORIES)
+    let kept = stories.slice(0, limit)
+    let payload = std.json.encode(SavedDiskStories {
+        stories: kept
+        cached_at_secs: cached_at_secs
+    })
+    if payload.len() > MAX_DISK_CACHE_FILE_BYTES {
+        return
+    }
+    let path = disk_stories_path(cache_dir, feed, page)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(payload).view_of())?
+}
+
+/// Loads a story page from disk cache, validating story IDs and sanitizing fields.
+pub fn load_disk_stories(cache_dir: str, feed: Feed, page: u64) -> Option<SavedDiskStories> needs { std.sys.Fs } {
+    let path = disk_stories_path(cache_dir, feed, page)
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    if raw.len() > MAX_DISK_CACHE_FILE_BYTES {
+        return .None
+    }
+    let saved = std.json.decode<SavedDiskStories>(raw) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let clean: Vec<Story> = []
+    for s in saved.stories {
+        if !is_valid_short_id(s.short_id) { continue }
+        let sf = if feed == .All { s.feed } else { feed }
+        clean.push(Story {
+            short_id: sanitize_single_line(s.short_id)
+            title: sanitize_single_line(s.title)
+            url: sanitize_single_line(s.url)
+            score: s.score
+            comment_count: s.comment_count
+            tags: s.tags.clone()
+            submitter_user: sanitize_single_line(s.submitter_user)
+            comments_url: sanitize_single_line(s.comments_url)
+            description_plain: sanitize_multiline(s.description_plain)
+            feed: sf
+        })
+        if clean.len() >= MAX_DISK_CACHED_STORIES { break }
+    }
+    .Some(SavedDiskStories {
+        stories: clean
+        cached_at_secs: saved.cached_at_secs
+    })
+}
+
+/// Saves story detail/comments to disk cache atomically.
+pub fn save_disk_detail(
+    cache_dir: str,
+    feed: Feed,
+    short_id: str,
+    detail: StoryDetail,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(path) = disk_detail_path(cache_dir, feed, short_id) else { return }
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let limit = std.num.min<u64>(detail.comments.len(), MAX_DISK_CACHED_COMMENTS)
+    let payload = std.json.encode(SavedDiskDetail {
+        title: detail.title.clone()
+        url: detail.url.clone()
+        comments: detail.comments.slice(0, limit)
+    })
+    if payload.len() > MAX_DISK_CACHE_FILE_BYTES {
+        return
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(payload).view_of())?
+}
+
+/// Loads story detail/comments from disk cache, validating IDs and sanitizing fields.
+pub fn load_disk_detail(cache_dir: str, feed: Feed, short_id: str) -> Option<StoryDetail> needs { std.sys.Fs } {
+    let .Some(path) = disk_detail_path(cache_dir, feed, short_id) else { return .None }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    if raw.len() > MAX_DISK_CACHE_FILE_BYTES {
+        return .None
+    }
+    let saved = std.json.decode<SavedDiskDetail>(raw) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let comments: Vec<Comment> = []
+    for c in saved.comments {
+        if !c.short_id.is_empty() && !is_valid_short_id(c.short_id) { continue }
+        comments.push(Comment {
+            short_id: c.short_id.clone()
+            comment_plain: sanitize_multiline(c.comment_plain)
+            score: c.score
+            depth: c.depth
+            commenting_user: sanitize_single_line(c.commenting_user)
+            is_deleted: c.is_deleted
+        })
+        if comments.len() >= MAX_DISK_CACHED_COMMENTS { break }
+    }
+    .Some(StoryDetail {
+        title: sanitize_single_line(saved.title)
+        url: sanitize_single_line(saved.url)
+        comments: comments
+    })
+}
+
+/// Prunes `.json` cache files in `cache_dir` when count exceeds `max_files`
+/// or total bytes exceed `max_total_bytes`.
+pub fn prune_disk_cache(cache_dir: str, max_files: u64, max_total_bytes: u64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(cache_dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    let paths: Vec<str> = []
+    let sizes: Vec<u64> = []
+    let total_bytes: u64 = 0
+    for ent in entries {
+        let name = ent.name
+        if !name.ends_with(".json") { continue }
+        let full = std.path.join(cache_dir, name)
+        let st = std.sys.Fs.lstat(full) catch {
+            std.sys.IoError { .. } => continue
+        }
+        if !(st.kind is .File) { continue }
+        paths.push(full)
+        sizes.push(st.len)
+        total_bytes += st.len
+    }
+    let remaining = paths.len()
+    let idx: u64 = 0
+    while idx < paths.len() && (remaining > max_files || total_bytes > max_total_bytes) {
+        if (try std.sys.Fs.remove(paths[idx])) is .Ok(_) {
+            if remaining > 0 { remaining -= 1 }
+            if total_bytes >= sizes[idx] { total_bytes -= sizes[idx] } else { total_bytes = 0 }
+        }
+        idx += 1
     }
 }

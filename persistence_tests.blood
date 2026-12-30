@@ -187,3 +187,158 @@ test "env path resolution and config overrides" {
         assert saved_raw.contains("\n")
     }
 }
+
+test "nested pincer-cli config json and warning collection" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/virtual/nested")?
+        let json = """
+        {
+          "keymap": "plain",
+          "startup": { "feed": "hn-ask", "page": 3, "restore_feed_page": true, "nav_mode": "infinite" },
+          "performance": {
+            "prefetch_max_pages": 12,
+            "hn_progressive_initial_comments": 8,
+            "hn_progressive_step_comments": 24,
+            "hn_comments_fetch_concurrency": 6
+          },
+          "network": {
+            "connect_timeout_ms": 2000,
+            "request_timeout_ms": 9000,
+            "retry_attempts": 3,
+            "retry_backoff_ms": 150
+          },
+          "ui": { "high_contrast": true, "theme": "mocha", "density": "cozy", "images": false, "split_pane": true },
+          "feeds": [ { "name": "Test RSS", "url": "https://rss.example/feed.xml" } ]
+        }
+        """
+        std.sys.write_text("/virtual/nested/config.json", json)?
+        let cfg = load_config_report_from("/virtual/nested/config.json")
+        assert cfg.keymap == "plain"
+        assert cfg.default_feed == "hn-ask"
+        assert cfg.startup_page == 3
+        assert cfg.restore_feed_page == true
+        assert cfg.nav_mode == "infinite"
+        assert cfg.prefetch_max_pages == 12
+        assert cfg.hn_progressive_initial_comments == 8
+        assert cfg.hn_progressive_step_comments == 24
+        assert cfg.hn_comments_fetch_concurrency == 6
+        assert cfg.connect_timeout_ms == 2000
+        assert cfg.request_timeout_ms == 9000
+        assert cfg.retry_attempts == 3
+        assert cfg.retry_backoff_ms == 150
+        assert cfg.high_contrast == true
+        assert cfg.theme == "mocha"
+        assert cfg.density == "cozy"
+        assert cfg.density_explicit == true
+        assert cfg.images == .Some(false)
+        assert cfg.split_pane == true
+        assert cfg.split_pane_explicit == true
+        assert cfg.feeds.len() == 1
+        assert cfg.warnings.is_empty()
+
+        std.sys.write_text("/virtual/nested/bad_vals.json", r#"{"theme":"solarized","keymap":"emacs"}"#)?
+        let warn_cfg = load_config_report_from("/virtual/nested/bad_vals.json")
+        assert warn_cfg.warnings.len() == 2
+    }
+}
+
+test "extended env overrides and legacy config fallback" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/legacy")
+        std.sys.Fs.make_dir_all("/home/legacy/.config/pincer-cli")?
+        std.sys.write_text("/home/legacy/.config/pincer-cli/config.json", r#"{"ui":{"theme":"nord"}}"#)?
+
+        std.sys.Env.Test.set("PINCER_KEYMAP", "plain")
+        std.sys.Env.Test.set("PINCER_STARTUP_FEED", "show")
+        std.sys.Env.Test.set("PINCER_STARTUP_PAGE", "4")
+        std.sys.Env.Test.set("PINCER_STARTUP_RESTORE_FEED_PAGE", "true")
+        std.sys.Env.Test.set("PINCER_DENSITY", "cozy")
+        std.sys.Env.Test.set("PINCER_IMAGES", "false")
+        std.sys.Env.Test.set("PINCER_SPLIT_PANE", "1")
+        std.sys.Env.Test.set("PINCER_PREFETCH_MAX_PAGES", "15")
+        std.sys.Env.Test.set("PINCER_HTTP_CONNECT_TIMEOUT_MS", "3000")
+        std.sys.Env.Test.set("PINCER_HTTP_REQUEST_TIMEOUT_MS", "1000")
+        std.sys.Env.Test.set("PINCER_HTTP_RETRY_ATTEMPTS", "4")
+        std.sys.Env.Test.set("PINCER_HTTP_RETRY_BACKOFF_MS", "500")
+
+        let cfg = load_config()
+        assert cfg.theme == "nord"
+        assert cfg.keymap == "plain"
+        assert cfg.default_feed == "show"
+        assert cfg.startup_page == 4
+        assert cfg.restore_feed_page == true
+        assert cfg.density == "cozy"
+        assert cfg.images == .Some(false)
+        assert cfg.split_pane == true
+        assert cfg.prefetch_max_pages == 15
+        assert cfg.connect_timeout_ms == 3000
+        assert cfg.request_timeout_ms == 3000 // clamped >= connect_timeout_ms
+        assert cfg.retry_attempts == 4
+        assert cfg.retry_backoff_ms == 500
+    }
+}
+
+test "persisted state preserves inline_images selection and clamps recent_story_keys" {
+    provide { std.sys.MemFs } {
+        let recents: Vec<str> = []
+        for i in 0..15 {
+            recents.push("hn:$i")
+        }
+        let st = PersistedState {
+            feed: .HnTop
+            page: 2
+            selected: 5
+            selected_story: "hn:42"
+            recent_story_keys: recents
+            inline_images: false
+            theme: .Dracula
+        }
+        let path = "/virtual/state/full.json"
+        save_state_to(path, st)?
+        let loaded = load_state_from(path)
+        assert loaded.feed == .HnTop
+        assert loaded.page == 2
+        assert loaded.selected == 5
+        assert loaded.selected_story == "hn:42"
+        assert loaded.inline_images == false
+        assert loaded.recent_story_keys.len() == 10
+        assert loaded.recent_story_keys[0] == "hn:0"
+        assert loaded.recent_story_keys[9] == "hn:9"
+    }
+}
+
+test "disk cache roundtrip traversal protection and pruning" {
+    provide { std.sys.MemFs } {
+        let dir = "/virtual/cache/pincer"
+        assert disk_detail_path(dir, .Hottest, "../escape").is_none()
+        assert disk_detail_path(dir, .Hottest, "abc123").is_some()
+
+        let stories: Vec<Story> = [
+            Story { short_id: "s1", title: "Cached \x1b[31mStory\x1b[0m", url: "https://example.com/1", feed: .Hottest },
+            Story { short_id: "bad/id", title: "Filtered", url: "https://example.com/2", feed: .Hottest },
+        ]
+        save_disk_stories(dir, .Hottest, 1, stories, 1000)?
+        let .Some(loaded_stories) = load_disk_stories(dir, .Hottest, 1) else { assert false; return }
+        assert loaded_stories.stories.len() == 1
+        assert loaded_stories.stories[0].short_id == "s1"
+        assert loaded_stories.stories[0].title == "Cached Story"
+        assert loaded_stories.cached_at_secs == 1000
+
+        let detail = StoryDetail {
+            title: "Thread"
+            url: "https://lobste.rs/s/s1"
+            comments: [Comment { short_id: "c1", comment_plain: "Hello", score: 5, depth: 0, commenting_user: "alice" }]
+        }
+        save_disk_detail(dir, .Hottest, "s1", detail)?
+        let .Some(loaded_detail) = load_disk_detail(dir, .Hottest, "s1") else { assert false; return }
+        assert loaded_detail.title == "Thread"
+        assert loaded_detail.comments.len() == 1
+
+        // Write extra files and verify pruning enforces max_files
+        save_disk_stories(dir, .Newest, 1, [Story { short_id: "n1", title: "N1", feed: .Newest }], 1001)?
+        save_disk_stories(dir, .HnTop, 1, [Story { short_id: "h1", title: "H1", feed: .HnTop }], 1002)?
+        prune_disk_cache(dir, 2, 10_000_000)
+        let remaining = std.sys.Fs.list(dir)?
+        assert remaining.len() <= 2
+    }
+}

@@ -82,6 +82,19 @@ pub fn Feed.label(f: Feed) -> str {
     }
 }
 
+pub fn Feed.slug(f: Feed) -> str {
+    match f {
+        .All => "all"
+        .Hottest => "hottest"
+        .Newest => "newest"
+        .HnTop => "hn-top"
+        .HnNew => "hn-new"
+        .HnAsk => "hn-ask"
+        .HnShow => "hn-show"
+        .Rss => "rss"
+    }
+}
+
 pub fn Feed.short_tab(f: Feed) -> str {
     match f {
         .All => "1:All"
@@ -133,15 +146,37 @@ pub fn Feed.hn_endpoint(f: Feed) -> str {
 }
 
 pub fn Feed.from_name(name: str) -> Option<Feed> {
-    match name {
-        "all" | "All" => .Some(.All)
-        "hottest" | "hot" | "Hottest" => .Some(.Hottest)
-        "newest" | "new" | "Newest" => .Some(.Newest)
-        "hn" | "hn-top" | "hntop" | "HnTop" => .Some(.HnTop)
-        "hn-new" | "hnnew" | "HnNew" => .Some(.HnNew)
-        "ask" | "hn-ask" | "hnask" | "HnAsk" => .Some(.HnAsk)
-        "show" | "hn-show" | "hnshow" | "HnShow" => .Some(.HnShow)
-        "rss" | "Rss" => .Some(.Rss)
+    match std.text.lower(name.trim()) {
+        "all" => .Some(.All)
+        "hottest" | "hot" | "lobsters hot" | "lobsters-hot" => .Some(.Hottest)
+        "newest" | "new" | "lobsters new" | "lobsters-new" => .Some(.Newest)
+        "hn" | "hn-top" | "hntop" | "hn top" => .Some(.HnTop)
+        "hn-new" | "hnnew" | "hn new" => .Some(.HnNew)
+        "ask" | "hn-ask" | "hnask" | "ask hn" => .Some(.HnAsk)
+        "show" | "hn-show" | "hnshow" | "show hn" => .Some(.HnShow)
+        "rss" => .Some(.Rss)
+        _ => .None
+    }
+}
+
+/// Keymap preset (`vim` or `plain`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum KeymapPreset {
+    Vim
+    Plain
+}
+
+pub fn KeymapPreset.slug(k: KeymapPreset) -> str {
+    match k {
+        .Vim => "vim"
+        .Plain => "plain"
+    }
+}
+
+pub fn KeymapPreset.from_name(s: str) -> Option<KeymapPreset> {
+    match std.text.lower(s.trim()) {
+        "vim" | "default" => .Some(.Vim)
+        "plain" | "non-vim" | "nonvim" => .Some(.Plain)
         _ => .None
     }
 }
@@ -366,6 +401,21 @@ pub fn ThemeId.display_name(t: ThemeId) -> str {
     }
 }
 
+pub fn ThemeId.description(t: ThemeId) -> str {
+    match t {
+        .Dark => "Crisp slate dark with cyan & coral accents"
+        .Pincer => "Signature lobster coral & sunset amber"
+        .Catppuccin => "Catppuccin Mocha pastel dark"
+        .TokyoNight => "Deep indigo neon night"
+        .Gruvbox => "Warm retro earthy dark"
+        .RosePine => "Muted pine, rose love & foam"
+        .Nord => "Arctic frost blue & aurora tones"
+        .Dracula => "Vibrant purple, cyan & pink"
+        .Light => "Clean ink-on-paper for light terminals"
+        .Ansi => "Strictly 16 ANSI colors (zero RGB)"
+    }
+}
+
 pub fn ThemeId.index(t: ThemeId) -> u64 {
     match t {
         .Dark => 0
@@ -397,17 +447,17 @@ pub fn ThemeId.from_index(idx: u64) -> ThemeId {
 }
 
 pub fn ThemeId.from_slug(s: str) -> Option<ThemeId> {
-    match s {
-        "dark" => .Some(.Dark)
-        "pincer" => .Some(.Pincer)
-        "catppuccin" => .Some(.Catppuccin)
-        "tokyo-night" | "tokyonight" => .Some(.TokyoNight)
-        "gruvbox" => .Some(.Gruvbox)
-        "rose-pine" | "rosepine" => .Some(.RosePine)
+    match std.text.lower(s.trim()) {
+        "dark" | "default" => .Some(.Dark)
+        "pincer" | "lobster" | "coral" => .Some(.Pincer)
+        "catppuccin" | "mocha" | "catppuccin-mocha" => .Some(.Catppuccin)
+        "tokyo-night" | "tokyonight" | "tokyo" => .Some(.TokyoNight)
+        "gruvbox" | "gruvbox-dark" => .Some(.Gruvbox)
+        "rose-pine" | "rosepine" | "rose" => .Some(.RosePine)
         "nord" => .Some(.Nord)
         "dracula" => .Some(.Dracula)
         "light" => .Some(.Light)
-        "ansi" => .Some(.Ansi)
+        "ansi" | "ansi16" | "ansi-16" | "16" => .Some(.Ansi)
         _ => .None
     }
 }
@@ -485,9 +535,23 @@ pub fn ApiError.message(e: ApiError) -> str {
     }
 }
 
+/// Runtime network and HN concurrency settings for `api.blood`.
+@derive(Copy, Eq)
+pub struct ApiRuntimeConfig {
+    connect_timeout_ms: u64 = 5_000
+    request_timeout_ms: u64 = 12_000
+    retry_attempts: u64 = 2
+    retry_backoff_ms: u64 = 200
+    hn_comments_fetch_concurrency: u64 = 12
+    hn_progressive_initial_comments: u64 = 10
+    hn_progressive_step_comments: u64 = 20
+}
+
 /// Background work requested by the pure `App` state machine.
 pub enum Effect {
     FetchStories { req_id: u64, feed: Feed, page: u64, append: bool, rss_feeds: Vec<RssFeedSource> }
+    PrefetchStories { feed: Feed, page: u64, rss_feeds: Vec<RssFeedSource> }
+    BgRefreshStories { req_id: u64, feed: Feed, page: u64, rss_feeds: Vec<RssFeedSource> }
     FetchDetail { req_id: u64, feed: Feed, short_id: str, story_key: str, preview: bool }
     FetchArticle { req_id: u64, story_key: str, url: str, fallback_title: str, self_text: str }
     FetchArticleImage { req_id: u64, story_key: str, url: str, alt: str }
@@ -495,6 +559,8 @@ pub enum Effect {
     OpenBrowser { url: str }
     CopyClipboard { text: str, label: str }
     SaveState { snapshot: PersistedState }
+    SaveDiskStories { feed: Feed, page: u64, stories: Vec<Story> }
+    SaveDiskDetail { feed: Feed, short_id: str, detail: StoryDetail }
 }
 
 /// Messages delivered to the TUI update loop (from widget clicks or background workers).
@@ -506,7 +572,11 @@ pub enum Msg {
     PickLink { idx: u64 }
     CloseOverlay
     StoriesLoaded { req_id: u64, feed: Feed, page: u64, append: bool, stories: Vec<Story> }
+    StoriesLoadedFallback { req_id: u64, feed: Feed, requested_page: u64, resolved_page: u64, append: bool, stories: Vec<Story> }
+    StoriesPrefetched { feed: Feed, page: u64, stories: Vec<Story> }
+    StoriesBgRefreshed { req_id: u64, feed: Feed, page: u64, stories: Vec<Story> }
     StoriesFailed { req_id: u64, feed: Feed, page: u64, error: str }
+    DetailPartial { req_id: u64, story_key: str, detail: StoryDetail, elapsed_ms: u64 }
     DetailLoaded { req_id: u64, story_key: str, preview: bool, detail: StoryDetail }
     DetailFailed { req_id: u64, story_key: str, preview: bool, error: str }
     ArticleLoaded { req_id: u64, story_key: str, article: ArticleText }
@@ -515,6 +585,7 @@ pub enum Msg {
     ImageFailed { req_id: u64, story_key: str, url: str, error: str }
     SearchLoaded { req_id: u64, query: str, stories: Vec<Story> }
     SearchFailed { req_id: u64, query: str, error: str }
+    RecordLoadTiming { ms: u64 }
     ActionToast { text: str, is_error: bool }
     Tick
 }
@@ -522,6 +593,11 @@ pub enum Msg {
 /// Persisted user state (`~/.local/state/pincer/state-v2.json`).
 @derive(Eq, std.Json)
 pub struct PersistedState {
+    feed: Feed = .Hottest
+    page: u64 = 1
+    selected: u64 = 0
+    selected_story: str = ""
+    recent_story_keys: Vec<str> = []
     theme: ThemeId = .Dark
     density: ListDensity = .Compact
     nav_mode: NavMode = .Paged
@@ -542,4 +618,41 @@ pub struct UserConfig {
     split_pane: bool = false
     high_contrast: bool = false
     feeds: Vec<RssFeedSource> = []
+    keymap: str = ""
+    startup_page: u64 = 1
+    restore_feed_page: bool = false
+    nav_mode: str = ""
+    images: Option<bool> = .None
+    split_pane_explicit: bool = false
+    density_explicit: bool = false
+    prefetch_max_pages: u64 = 20
+    hn_progressive_initial_comments: u64 = 10
+    hn_progressive_step_comments: u64 = 20
+    hn_comments_fetch_concurrency: u64 = 12
+    connect_timeout_ms: u64 = 5_000
+    request_timeout_ms: u64 = 12_000
+    retry_attempts: u64 = 2
+    retry_backoff_ms: u64 = 200
+    warnings: Vec<str> = []
+}
+
+/// Extracts clamped `ApiRuntimeConfig` matching `pincer-cli` bounds.
+pub fn UserConfig.api_config(cfg: UserConfig) -> ApiRuntimeConfig {
+    let connect_ms = std.num.clamp<u64>(cfg.connect_timeout_ms, 100, 30_000)
+    let raw_req_ms = std.num.clamp<u64>(cfg.request_timeout_ms, 500, 60_000)
+    let request_ms = if raw_req_ms < connect_ms { connect_ms } else { raw_req_ms }
+    let retries = std.num.clamp<u64>(cfg.retry_attempts, 1, 5)
+    let backoff_ms = std.num.min<u64>(cfg.retry_backoff_ms, 5_000)
+    let concurrency = std.num.clamp<u64>(cfg.hn_comments_fetch_concurrency, 1, 24)
+    let initial = std.num.clamp<u64>(cfg.hn_progressive_initial_comments, 1, 200)
+    let step = std.num.clamp<u64>(cfg.hn_progressive_step_comments, 10, 200)
+    ApiRuntimeConfig {
+        connect_timeout_ms: connect_ms
+        request_timeout_ms: request_ms
+        retry_attempts: retries
+        retry_backoff_ms: backoff_ms
+        hn_comments_fetch_concurrency: concurrency
+        hn_progressive_initial_comments: initial
+        hn_progressive_step_comments: step
+    }
 }

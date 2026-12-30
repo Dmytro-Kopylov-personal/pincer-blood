@@ -20,10 +20,14 @@ pub struct Palette {
     pub code_bg: ui.tokens.PackedColor
     pub selected_bg: ui.tokens.PackedColor
     pub selected_bar: ui.tokens.PackedColor
+    pub selected_user_fg: ui.tokens.PackedColor
+    pub selected_user_bg: ui.tokens.PackedColor
     pub op_fg: ui.tokens.PackedColor
     pub op_bg: ui.tokens.PackedColor
     pub banner_bg: ui.tokens.PackedColor
     pub banner_fg: ui.tokens.PackedColor
+    pub ribbon_bg: ui.tokens.PackedColor
+    pub ribbon_fg: ui.tokens.PackedColor
     pub chip_fg: ui.tokens.PackedColor
     pub overlay_bg: ui.tokens.PackedColor
     pub keycap_fg: ui.tokens.PackedColor
@@ -58,10 +62,14 @@ priv fn high_contrast_ansi_palette() -> Palette {
         code_bg: theme_ansi(15)
         selected_bg: theme_ansi(4)
         selected_bar: theme_ansi(11)
+        selected_user_fg: theme_ansi(0)
+        selected_user_bg: theme_ansi(15)
         op_fg: theme_ansi(0)
         op_bg: theme_ansi(14)
         banner_bg: theme_ansi(15)
         banner_fg: theme_ansi(0)
+        ribbon_bg: theme_ansi(0)
+        ribbon_fg: theme_ansi(15)
         chip_fg: theme_ansi(0)
         overlay_bg: theme_ansi(0)
         keycap_fg: theme_ansi(11)
@@ -89,10 +97,14 @@ priv fn high_contrast_rgb_palette() -> Palette {
         code_bg: theme_rgb(255, 255, 255)
         selected_bg: theme_rgb(0, 0, 170)
         selected_bar: theme_rgb(255, 255, 0)
+        selected_user_fg: theme_rgb(0, 0, 0)
+        selected_user_bg: theme_rgb(255, 255, 255)
         op_fg: theme_rgb(0, 0, 0)
         op_bg: theme_rgb(128, 255, 255)
         banner_bg: theme_rgb(255, 255, 255)
         banner_fg: theme_rgb(0, 0, 0)
+        ribbon_bg: theme_rgb(0, 0, 0)
+        ribbon_fg: theme_rgb(255, 255, 255)
         chip_fg: theme_rgb(0, 0, 0)
         overlay_bg: theme_rgb(0, 0, 0)
         keycap_fg: theme_rgb(255, 255, 0)
@@ -142,10 +154,14 @@ pub fn Palette.for_theme(theme: ThemeId, high_contrast: bool) -> Palette {
             code_bg: theme_rgb(34, 40, 54)
             selected_bg: theme_rgb(42, 49, 64)
             selected_bar: theme_rgb(94, 214, 236)
+            selected_user_fg: theme_rgb(18, 22, 31)
+            selected_user_bg: theme_rgb(245, 194, 107)
             op_fg: theme_rgb(18, 22, 31)
             op_bg: theme_rgb(244, 114, 100)
             banner_bg: theme_rgb(26, 31, 43)
             banner_fg: theme_rgb(236, 240, 248)
+            ribbon_bg: theme_rgb(33, 39, 53)
+            ribbon_fg: theme_rgb(184, 196, 216)
             chip_fg: theme_rgb(18, 22, 31)
             overlay_bg: theme_rgb(19, 23, 33)
             keycap_fg: theme_rgb(236, 240, 248)
@@ -182,10 +198,14 @@ pub fn Palette.for_theme(theme: ThemeId, high_contrast: bool) -> Palette {
             code_bg: theme_rgb(48, 34, 34)
             selected_bg: theme_rgb(58, 39, 39)
             selected_bar: theme_rgb(240, 104, 82)
+            selected_user_fg: theme_rgb(24, 16, 16)
+            selected_user_bg: theme_rgb(247, 184, 92)
             op_fg: theme_rgb(24, 16, 16)
             op_bg: theme_rgb(240, 104, 82)
             banner_bg: theme_rgb(36, 24, 25)
             banner_fg: theme_rgb(248, 239, 230)
+            ribbon_bg: theme_rgb(46, 31, 32)
+            ribbon_fg: theme_rgb(214, 194, 184)
             chip_fg: theme_rgb(24, 16, 16)
             overlay_bg: theme_rgb(28, 19, 20)
             keycap_fg: theme_rgb(247, 184, 92)
@@ -222,10 +242,14 @@ pub fn Palette.for_theme(theme: ThemeId, high_contrast: bool) -> Palette {
             code_bg: theme_rgb(49, 50, 68)
             selected_bg: theme_rgb(49, 50, 68)
             selected_bar: theme_rgb(203, 166, 247)
+            selected_user_fg: theme_rgb(24, 24, 37)
+            selected_user_bg: theme_rgb(249, 226, 175)
             op_fg: theme_rgb(24, 24, 37)
             op_bg: theme_rgb(243, 139, 168)
             banner_bg: theme_rgb(24, 24, 37)
             banner_fg: theme_rgb(205, 214, 244)
+            ribbon_bg: theme_rgb(30, 30, 46)
+            ribbon_fg: theme_rgb(186, 194, 222)
             chip_fg: theme_rgb(24, 24, 37)
             overlay_bg: theme_rgb(24, 24, 37)
             keycap_fg: theme_rgb(203, 166, 247)
@@ -262,10 +286,14 @@ pub fn Palette.for_theme(theme: ThemeId, high_contrast: bool) -> Palette {
             code_bg: theme_rgb(36, 40, 59)
             selected_bg: theme_rgb(40, 52, 87)
             selected_bar: theme_rgb(125, 207, 255)
+            selected_user_fg: theme_rgb(26, 27, 38)
+            selected_user_bg: theme_rgb(224, 175, 104)
             op_fg: theme_rgb(26, 27, 38)
             op_bg: theme_rgb(247, 118, 142)
             banner_bg: theme_rgb(26, 27, 38)
             banner_fg: theme_rgb(192, 202, 245)
+            ribbon_bg: theme_rgb(31, 35, 53)
+            ribbon_fg: theme_rgb(169, 177, 214)
             chip_fg: theme_rgb(26, 27, 38)
             overlay_bg: theme_rgb(22, 22, 30)
             keycap_fg: theme_rgb(125, 207, 255)
@@ -302,10 +330,14 @@ pub fn Palette.for_theme(theme: ThemeId, high_contrast: bool) -> Palette {
             code_bg: theme_rgb(60, 56, 54)
             selected_bg: theme_rgb(60, 56, 54)
             selected_bar: theme_rgb(250, 189, 47)
+            selected_user_fg: theme_rgb(40, 40, 40)
+            selected_user_bg: theme_rgb(250, 189, 47)
             op_fg: theme_rgb(40, 40, 40)
             op_bg: theme_rgb(254, 128, 25)
             banner_bg: theme_rgb(40, 40, 40)
             banner_fg: theme_rgb(235, 219, 178)
+            ribbon_bg: theme_rgb(50, 48, 47)
+            ribbon_fg: theme_rgb(213, 196, 161)
             chip_fg: theme_rgb(40, 40, 40)
             overlay_bg: theme_rgb(29, 32, 33)
             keycap_fg: theme_rgb(250, 189, 47)
@@ -342,10 +374,14 @@ pub fn Palette.for_theme(theme: ThemeId, high_contrast: bool) -> Palette {
             code_bg: theme_rgb(31, 29, 46)
             selected_bg: theme_rgb(38, 35, 58)
             selected_bar: theme_rgb(235, 111, 146)
+            selected_user_fg: theme_rgb(25, 23, 36)
+            selected_user_bg: theme_rgb(246, 193, 119)
             op_fg: theme_rgb(25, 23, 36)
             op_bg: theme_rgb(235, 111, 146)
             banner_bg: theme_rgb(25, 23, 36)
             banner_fg: theme_rgb(224, 222, 244)
+            ribbon_bg: theme_rgb(31, 29, 46)
+            ribbon_fg: theme_rgb(144, 140, 170)
             chip_fg: theme_rgb(25, 23, 36)
             overlay_bg: theme_rgb(25, 23, 36)
             keycap_fg: theme_rgb(235, 188, 186)
@@ -382,10 +418,14 @@ pub fn Palette.for_theme(theme: ThemeId, high_contrast: bool) -> Palette {
             code_bg: theme_rgb(59, 66, 82)
             selected_bg: theme_rgb(67, 76, 94)
             selected_bar: theme_rgb(136, 192, 208)
+            selected_user_fg: theme_rgb(46, 52, 64)
+            selected_user_bg: theme_rgb(235, 203, 139)
             op_fg: theme_rgb(46, 52, 64)
             op_bg: theme_rgb(191, 97, 106)
             banner_bg: theme_rgb(46, 52, 64)
             banner_fg: theme_rgb(236, 239, 244)
+            ribbon_bg: theme_rgb(59, 66, 82)
+            ribbon_fg: theme_rgb(216, 222, 233)
             chip_fg: theme_rgb(46, 52, 64)
             overlay_bg: theme_rgb(46, 52, 64)
             keycap_fg: theme_rgb(136, 192, 208)
@@ -422,10 +462,14 @@ pub fn Palette.for_theme(theme: ThemeId, high_contrast: bool) -> Palette {
             code_bg: theme_rgb(52, 55, 70)
             selected_bg: theme_rgb(68, 71, 90)
             selected_bar: theme_rgb(255, 121, 198)
+            selected_user_fg: theme_rgb(40, 42, 54)
+            selected_user_bg: theme_rgb(241, 250, 140)
             op_fg: theme_rgb(40, 42, 54)
             op_bg: theme_rgb(255, 121, 198)
             banner_bg: theme_rgb(33, 34, 44)
             banner_fg: theme_rgb(248, 248, 242)
+            ribbon_bg: theme_rgb(40, 42, 54)
+            ribbon_fg: theme_rgb(205, 214, 244)
             chip_fg: theme_rgb(40, 42, 54)
             overlay_bg: theme_rgb(33, 34, 44)
             keycap_fg: theme_rgb(139, 233, 253)
@@ -462,10 +506,14 @@ pub fn Palette.for_theme(theme: ThemeId, high_contrast: bool) -> Palette {
             code_bg: theme_rgb(234, 238, 245)
             selected_bg: theme_rgb(218, 228, 244)
             selected_bar: theme_rgb(24, 100, 192)
+            selected_user_fg: theme_rgb(0, 0, 0)
+            selected_user_bg: theme_rgb(248, 208, 96)
             op_fg: theme_rgb(255, 255, 255)
             op_bg: theme_rgb(196, 48, 56)
             banner_bg: theme_rgb(226, 232, 240)
             banner_fg: theme_rgb(0, 0, 0)
+            ribbon_bg: theme_rgb(236, 240, 246)
+            ribbon_fg: theme_rgb(54, 62, 78)
             chip_fg: theme_rgb(255, 255, 255)
             overlay_bg: theme_rgb(246, 248, 251)
             keycap_fg: theme_rgb(24, 100, 192)
@@ -502,10 +550,14 @@ pub fn Palette.for_theme(theme: ThemeId, high_contrast: bool) -> Palette {
             code_bg: theme_ansi(0)
             selected_bg: theme_ansi(8)
             selected_bar: theme_ansi(6)
+            selected_user_fg: theme_ansi(0)
+            selected_user_bg: theme_ansi(3)
             op_fg: theme_ansi(0)
             op_bg: theme_ansi(1)
             banner_bg: theme_ansi(8)
             banner_fg: theme_ansi(15)
+            ribbon_bg: theme_ansi(0)
+            ribbon_fg: theme_ansi(7)
             chip_fg: theme_ansi(0)
             overlay_bg: theme_ansi(0)
             keycap_fg: theme_ansi(6)
@@ -554,6 +606,48 @@ pub fn Palette.to_tui_theme(p: Palette) -> tui.Theme {
 /// Returns the 5-color swatch preview `[accent, hot, warning, success, saved]`.
 pub fn Palette.swatches(p: Palette) -> [ui.tokens.PackedColor; 5] {
     [p.accent, p.hot, p.warning, p.success, p.saved]
+}
+
+/// Source accent color matching `pincer-cli`: saved, Lobsters hot, HN warning, RSS accent, All success.
+pub fn Palette.source_color(p: Palette, source: Option<Source>, is_bookmarks: bool) -> ui.tokens.PackedColor {
+    if is_bookmarks { return p.saved }
+    match source {
+        .Some(.Lobsters) => p.hot
+        .Some(.HackerNews) => p.warning
+        .Some(.Rss) => p.accent
+        .None => p.success
+    }
+}
+
+/// Smooth 2-stop gradient color between `p.hot` and `p.accent` for truecolor themes.
+/// Falls back to flat `p.accent` in ANSI-16 and high-contrast modes.
+pub fn brand_gradient_color(
+    p: Palette,
+    idx: u64,
+    total: u64,
+    theme: ThemeId,
+    high_contrast: bool,
+) -> ui.tokens.PackedColor {
+    if high_contrast || theme == .Ansi {
+        return p.accent
+    }
+    if p.hot.tag() != ui.tokens.COLOR_TAG_RGB || p.accent.tag() != ui.tokens.COLOR_TAG_RGB {
+        return p.accent
+    }
+    let raw1 = p.hot.raw()
+    let raw2 = p.accent.raw()
+    let r1 = ((raw1 >> 16) & 255).to_i64()
+    let g1 = ((raw1 >> 8) & 255).to_i64()
+    let b1 = (raw1 & 255).to_i64()
+    let r2 = ((raw2 >> 16) & 255).to_i64()
+    let g2 = ((raw2 >> 8) & 255).to_i64()
+    let b2 = (raw2 & 255).to_i64()
+    let denom: i64 = if total > 1 { (total - 1).to_i64() } else { 1 }
+    let t = idx.to_i64()
+    let r = (r1 + ((r2 - r1) * t) / denom).to_u8()
+    let g = (g1 + ((g2 - g1) * t) / denom).to_u8()
+    let b = (b1 + ((b2 - b1) * t) / denom).to_u8()
+    ui.tokens.PackedColor.rgb(r, g, b)
 }
 
 @overflow(wrap)

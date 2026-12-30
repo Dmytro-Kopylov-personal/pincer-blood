@@ -9,6 +9,7 @@ priv struct CliOptions {
     smoke: bool = false
     theme: Option<ThemeId> = .None
     feed: Option<Feed> = .None
+    keymap: Option<KeymapPreset> = .None
     high_contrast: bool = false
 }
 
@@ -35,6 +36,11 @@ priv fn main_parse_cli(args: Vec<str>) -> CliOptions {
             if Feed.from_name(args[i]) is .Some(f) {
                 opts.feed = .Some(f)
             }
+        } else if arg == "--keymap" && i + 1 < args.len() {
+            i += 1
+            if KeymapPreset.from_name(args[i]) is .Some(km) {
+                opts.keymap = .Some(km)
+            }
         }
         i += 1
     }
@@ -42,7 +48,7 @@ priv fn main_parse_cli(args: Vec<str>) -> CliOptions {
 }
 
 priv fn main_help_text() -> str {
-    "pincer-blood $PINCER_VERSION — Terminal client for Lobsters, Hacker News, and RSS/Atom feeds\n\nUsage:\n  pincer-blood [OPTIONS]\n\nOptions:\n  --theme <slug>     Start with theme (dark, pincer, catppuccin, tokyo-night, gruvbox, rose-pine, nord, dracula, light, ansi)\n  --feed <name>      Start with feed (all, hot, new, hn, hn-new, ask, show, rss)\n  --high-contrast    Enable high-contrast accessibility palette\n  --smoke            Run live end-to-end API + headless TUI smoke check and exit\n  -V, --version      Print version\n  -h, --help         Print this help\n"
+    "pincer-blood $PINCER_VERSION — Terminal client for Lobsters, Hacker News, and RSS/Atom feeds\n\nUsage:\n  pincer-blood [OPTIONS]\n\nOptions:\n  --theme <slug>     Start with theme (dark, pincer, catppuccin, tokyo-night, gruvbox, rose-pine, nord, dracula, light, ansi)\n  --feed <name>      Start with feed (all, hot, new, hn, hn-new, ask, show, rss)\n  --keymap <preset>  Keymap preset (vim, plain)\n  --high-contrast    Enable high-contrast accessibility palette\n  --smoke            Run live end-to-end API + headless TUI smoke check and exit\n  -V, --version      Print version\n  -h, --help         Print this help\n"
 }
 
 priv fn main_is_safe_http_url(url: str) -> bool {
@@ -107,26 +113,47 @@ priv fn main_copy_with_program(program: str, args: Vec<str>, text: str) -> bool 
     }
 }
 
-priv fn main_copy_clipboard(text: str) -> Result<(), str> needs { std.sys.Process } {
+priv fn main_in_ssh() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("SSH_CONNECTION") ?? "").len() > 0
+        || (std.sys.Env.var("SSH_TTY") ?? "").len() > 0
+        || (std.sys.Env.var("SSH_CLIENT") ?? "").len() > 0
+}
+
+priv fn main_write_osc52(text: str, in_tmux: bool) -> bool needs { std.sys.Stdio } {
+    let mux = if in_tmux { terminal.Mux.Tmux } else { terminal.Mux.None }
+    let seq = terminal.clip_seq_for(text, mux)
+    (try std.sys.Stdio.write_out(seq)).is_ok()
+}
+
+priv fn main_copy_clipboard(text: str, in_ssh: bool, in_tmux: bool) -> Result<(), str> needs { std.sys.Process, std.sys.Stdio } {
     if text.is_empty() {
         return .Err("Nothing to copy")
     }
-    if std.os.target() is .MacOs {
-        if main_copy_with_program("pbcopy", [], text) {
-            return .Ok(())
+    if !in_ssh {
+        if std.os.target() is .MacOs {
+            if main_copy_with_program("pbcopy", [], text) {
+                return .Ok(())
+            }
+        } else if std.os.target() is .Windows {
+            if main_copy_with_program("clip", [], text) {
+                return .Ok(())
+            }
+        } else {
+            if main_copy_with_program("wl-copy", [], text) {
+                return .Ok(())
+            }
+            if main_copy_with_program("xclip", ["-selection", "clipboard"], text) {
+                return .Ok(())
+            }
+            if main_copy_with_program("xsel", ["--clipboard", "--input"], text) {
+                return .Ok(())
+            }
         }
-        return .Err("pbcopy failed")
     }
-    if main_copy_with_program("wl-copy", [], text) {
+    if main_write_osc52(text, in_tmux) {
         return .Ok(())
     }
-    if main_copy_with_program("xclip", ["-selection", "clipboard"], text) {
-        return .Ok(())
-    }
-    if main_copy_with_program("xsel", ["--clipboard", "--input"], text) {
-        return .Ok(())
-    }
-    .Err("No clipboard tool found (pbcopy/wl-copy/xclip/xsel)")
+    .Err("No clipboard tool available")
 }
 
 priv fn main_send_msg(out: std.sync.Sink<Msg>, waker: terminal.Waker, move msg: Msg) needs { terminal.TermWakeSys } {
@@ -134,30 +161,150 @@ priv fn main_send_msg(out: std.sync.Sink<Msg>, waker: terminal.Waker, move msg: 
     let _ = waker.wake()
 }
 
+priv fn main_parse_recent_key(key: str) -> Option<(Feed, str)> {
+    let parts = key.split(":")
+    if parts.len() != 2 { return .None }
+    let src = parts[0]
+    let sid = parts[1]
+    if !is_valid_short_id(sid) { return .None }
+    let feed = match src {
+        "lobsters" => Feed.Hottest
+        "hn" => Feed.HnTop
+        _ => return .None
+    }
+    .Some((feed, sid.clone()))
+}
+
+priv fn main_fetch_stories_parallel(
+    feed: Feed,
+    page: u64,
+    rss_feeds: Vec<RssFeedSource>,
+) -> (u64, bool, Vec<Story>) needs { http.Client, std.tasks.Tasks } fails { ApiError } {
+    if feed != .All {
+        return fetch_stories_with_fallback(feed, page, rss_feeds)?
+    }
+    let (lob_res, hn_res) = scope {
+        let lob_t = fork { try fetch_lobsters_stories(.Hottest, page) }
+        let hn_t = fork { try fetch_hn_stories(.HnTop, page) }
+        let lr = std.tasks.Task.join_ok(move lob_t)
+        let hr = std.tasks.Task.join_ok(move hn_t)
+        (lr, hr)
+    }
+    match (lob_res, hn_res) {
+        (.Ok(lob), .Ok(hn)) => {
+            let merged = interleave_stories(lob, hn)
+            if page > 1 && merged.is_empty() {
+                let (lp, hp) = scope {
+                    let lt = fork { try fetch_lobsters_stories(.Hottest, 1) }
+                    let ht = fork { try fetch_hn_stories(.HnTop, 1) }
+                    (std.tasks.Task.join_ok(move lt), std.tasks.Task.join_ok(move ht))
+                }
+                match (lp, hp) {
+                    (.Ok(l1), .Ok(h1)) => (1, true, interleave_stories(l1, h1))
+                    (.Ok(l1), .Err(_)) => (1, true, l1)
+                    (.Err(_), .Ok(h1)) => (1, true, h1)
+                    (.Err(e), .Err(_)) => fail e
+                }
+            } else {
+                (page, false, merged)
+            }
+        }
+        (.Ok(lob), .Err(_)) => (page, false, lob)
+        (.Err(_), .Ok(hn)) => (page, false, hn)
+        (.Err(e), .Err(_)) => fail e
+    }
+}
+
 priv fn main_execute_effect(
     move eff: Effect,
     state_path: Option<str>,
+    cache_dir: Option<str>,
+    api_cfg: ApiRuntimeConfig,
+    in_ssh: bool,
+    in_tmux: bool,
     out: std.sync.Sink<Msg>,
     waker: terminal.Waker,
-) needs { http.Client, std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, terminal.TermWakeSys } {
     match move eff {
         .FetchStories { req_id, feed, page, append, rss_feeds } => {
-            let res = try fetch_stories(feed, page, rss_feeds)
+            let res = try main_fetch_stories_parallel(feed, page, rss_feeds)
             match res {
-                .Ok(stories) => main_send_msg(out, waker, .StoriesLoaded { req_id, feed, page, append, stories })
+                .Ok((resolved_page, fell_back, stories)) => {
+                    if fell_back {
+                        main_send_msg(out, waker, .StoriesLoadedFallback {
+                            req_id,
+                            feed,
+                            requested_page: page,
+                            resolved_page,
+                            append,
+                            stories,
+                        })
+                    } else {
+                        main_send_msg(out, waker, .StoriesLoaded { req_id, feed, page: resolved_page, append, stories })
+                    }
+                }
                 .Err(err) => main_send_msg(out, waker, .StoriesFailed { req_id, feed, page, error: err.message() })
             }
         }
+        .PrefetchStories { feed, page, rss_feeds } => {
+            let res = try fetch_stories(feed, page, rss_feeds)
+            if res is .Ok(stories) {
+                if !stories.is_empty() {
+                    main_send_msg(out, waker, .StoriesPrefetched { feed, page, stories })
+                }
+            }
+        }
+        .BgRefreshStories { req_id, feed, page, rss_feeds } => {
+            let res = try main_fetch_stories_parallel(feed, page, rss_feeds)
+            if res is .Ok((_, _, stories)) {
+                main_send_msg(out, waker, .StoriesBgRefreshed { req_id, feed, page, stories })
+            }
+        }
         .FetchDetail { req_id, feed, short_id, story_key, preview } => {
+            let t0 = std.sys.Clock.now()
             let max_comments: u64 = if preview { 15 } else { 250 }
-            let res = try fetch_story_detail(feed, short_id, max_comments)
-            match res {
-                .Ok(detail) => main_send_msg(out, waker, .DetailLoaded { req_id, story_key, preview, detail })
-                .Err(err) => main_send_msg(out, waker, .DetailFailed { req_id, story_key, preview, error: err.message() })
+            if !preview && feed.source() == .Some(.HackerNews) {
+                let res = try fetch_hn_detail_progressive(
+                    short_id,
+                    max_comments,
+                    api_cfg,
+                    { partial =>
+                        let now_ns = std.sys.Clock.now()
+                        let elapsed_ms = if now_ns >= t0 { (now_ns - t0) / 1_000_000 } else { 0 }
+                        let _ = out.try_send(.DetailPartial {
+                            req_id,
+                            story_key: story_key.clone(),
+                            detail: partial.clone(),
+                            elapsed_ms,
+                        })
+                    },
+                )
+                let end_ns = std.sys.Clock.now()
+                let elapsed_ms = if end_ns >= t0 { (end_ns - t0) / 1_000_000 } else { 0 }
+                main_send_msg(out, waker, .RecordLoadTiming { ms: elapsed_ms })
+                match res {
+                    .Ok(detail) => main_send_msg(out, waker, .DetailLoaded { req_id, story_key, preview, detail })
+                    .Err(err) => main_send_msg(out, waker, .DetailFailed { req_id, story_key, preview, error: err.message() })
+                }
+            } else {
+                let res = try fetch_story_detail(feed, short_id, max_comments)
+                if !preview {
+                    let end_ns = std.sys.Clock.now()
+                    let elapsed_ms = if end_ns >= t0 { (end_ns - t0) / 1_000_000 } else { 0 }
+                    main_send_msg(out, waker, .RecordLoadTiming { ms: elapsed_ms })
+                }
+                match res {
+                    .Ok(detail) => main_send_msg(out, waker, .DetailLoaded { req_id, story_key, preview, detail })
+                    .Err(err) => main_send_msg(out, waker, .DetailFailed { req_id, story_key, preview, error: err.message() })
+                }
             }
         }
         .FetchArticle { req_id, story_key, url, fallback_title, self_text } => {
+            let t0 = std.sys.Clock.now()
             let res = try fetch_article_with_pdf_fallback(url, fallback_title, self_text)
+            let end_ns = std.sys.Clock.now()
+            let elapsed_ms = if end_ns >= t0 { (end_ns - t0) / 1_000_000 } else { 0 }
+            main_send_msg(out, waker, .RecordLoadTiming { ms: elapsed_ms })
             match res {
                 .Ok(article) => main_send_msg(out, waker, .ArticleLoaded { req_id, story_key, article })
                 .Err(err) => main_send_msg(out, waker, .ArticleFailed { req_id, story_key, error: err.message() })
@@ -184,7 +331,7 @@ priv fn main_execute_effect(
             }
         }
         .CopyClipboard { text, label } => {
-            match main_copy_clipboard(text) {
+            match main_copy_clipboard(text, in_ssh, in_tmux) {
                 .Ok(_) => main_send_msg(out, waker, .ActionToast { text: "✓ Copied $label", is_error: false })
                 .Err(msg) => main_send_msg(out, waker, .ActionToast { text: msg, is_error: true })
             }
@@ -196,31 +343,83 @@ priv fn main_execute_effect(
                 }
             }
         }
+        .SaveDiskStories { feed, page, stories } => {
+            if cache_dir is .Some(dir) {
+                save_disk_stories(dir, feed, page, stories, 0) catch {
+                    std.sys.IoError { .. } => return
+                }
+                prune_disk_cache(dir, MAX_DISK_CACHE_FILES, MAX_DISK_CACHE_TOTAL_BYTES)
+            }
+        }
+        .SaveDiskDetail { feed, short_id, detail } => {
+            if cache_dir is .Some(dir) {
+                save_disk_detail(dir, feed, short_id, detail) catch {
+                    std.sys.IoError { .. } => return
+                }
+                prune_disk_cache(dir, MAX_DISK_CACHE_FILES, MAX_DISK_CACHE_TOTAL_BYTES)
+            }
+        }
     }
 }
 
-priv fn main_dispatch_effects(jobs_sink: std.sync.Sink<Effect>, move effects: Vec<Effect>) {
+priv fn main_is_bg_effect(eff: Effect) -> bool {
+    match eff {
+        .PrefetchStories { .. }
+        | .BgRefreshStories { .. }
+        | .FetchArticleImage { .. }
+        | .SaveDiskStories { .. }
+        | .SaveDiskDetail { .. } => true
+        .FetchDetail { preview, .. } => preview
+        _ => false
+    }
+}
+
+priv fn main_dispatch_effects(
+    io_sink: std.sync.Sink<Effect>,
+    bg_sink: std.sync.Sink<Effect>,
+    move effects: Vec<Effect>,
+) {
     for eff in move effects {
-        let _ = jobs_sink.try_send(move eff)
+        if main_is_bg_effect(eff) {
+            let _ = bg_sink.try_send(move eff)
+        } else {
+            let _ = io_sink.try_send(move eff)
+        }
     }
 }
 
 priv fn main_draw(mut app: App, mut v: tui.View<Msg>) {
+    app.frame_count += 1
     app.viewport_cols = v.width()
     app.viewport_rows = v.height()
     draw_app(app, mut v)
 }
 
-priv fn main_on_msg(mut app: App, move msg: Msg, jobs_sink: std.sync.Sink<Effect>) -> tui.Action {
+priv fn main_on_msg(
+    mut app: App,
+    move msg: Msg,
+    io_sink: std.sync.Sink<Effect>,
+    bg_sink: std.sync.Sink<Effect>,
+) -> tui.Action {
     let effects = app.apply_msg(move msg)
-    main_dispatch_effects(jobs_sink, move effects)
+    main_dispatch_effects(io_sink, bg_sink, move effects)
     if app.quit { .Quit } else { .Redraw }
 }
 
-priv fn main_on_event(mut app: App, ev: terminal.Event, rx: [u8], jobs_sink: std.sync.Sink<Effect>) -> tui.Action {
+priv fn main_on_event(
+    mut app: App,
+    ev: terminal.Event,
+    rx: [u8],
+    io_sink: std.sync.Sink<Effect>,
+    bg_sink: std.sync.Sink<Effect>,
+) -> tui.Action {
     match ev {
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE {
+                return .None
+            }
+            let ignored_mods = terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META
+            if (mods & ignored_mods) != 0 {
                 return .None
             }
             if code == 'c' && (mods & terminal.MOD_CTRL) != 0 {
@@ -228,7 +427,7 @@ priv fn main_on_event(mut app: App, ev: terminal.Event, rx: [u8], jobs_sink: std
                 return .Quit
             }
             let effects = app.handle_key(code, mods)
-            main_dispatch_effects(jobs_sink, move effects)
+            main_dispatch_effects(io_sink, bg_sink, move effects)
             if app.quit { .Quit } else { .Redraw }
         }
         .Mouse { kind, col, .. } => {
@@ -237,7 +436,7 @@ priv fn main_on_event(mut app: App, ev: terminal.Event, rx: [u8], jobs_sink: std
                 let split_x = (app.viewport_cols.to_u64() * 58) / 100
                 let in_preview = app.split_pane && app.viewport_cols >= 100 && col.to_u64() >= split_x
                 let effects = app.handle_scroll(ScrollInput { down, in_preview })
-                main_dispatch_effects(jobs_sink, move effects)
+                main_dispatch_effects(io_sink, bg_sink, move effects)
                 .Redraw
             } else {
                 .None
@@ -249,17 +448,21 @@ priv fn main_on_event(mut app: App, ev: terminal.Event, rx: [u8], jobs_sink: std
             .Redraw
         }
         .Paste { span } => {
-            if app.prompt != .None {
+            if app.prompt != .None && app.overlay != .Help {
                 let start = span.off.to_u64()
                 let end = start + span.len.to_u64()
                 if end <= rx.len() {
                     if (try std.text.from_utf8_slice(rx[start..end])).ok() is .Some(raw) {
                         let clean = sanitize_single_line(raw)
-                        app.prompt_text.push(clean)
-                        if app.prompt == .LocalFilter {
-                            app.local_filter = app.prompt_text.clone()
-                            app.selected = 0
-                            app.list_scroll = 0
+                        let rem = if app.prompt_text.len() < 256 { 256 - app.prompt_text.len() } else { 0 }
+                        if rem > 0 {
+                            let cut = if clean.len() > rem { clean.floor_char_boundary(rem) } else { clean.len() }
+                            app.prompt_text.push(clean[0..cut].clone())
+                            if app.prompt == .LocalFilter {
+                                app.local_filter = app.prompt_text.clone()
+                                app.selected = 0
+                                app.list_scroll = 0
+                            }
                         }
                         return .Redraw
                     }
@@ -365,7 +568,10 @@ pub fn main() -> u8 {
             cfg.theme = th.slug()
         }
         if opts.feed is .Some(f) {
-            cfg.default_feed = f.label()
+            cfg.default_feed = f.slug()
+        }
+        if opts.keymap is .Some(km) {
+            cfg.keymap = km.slug()
         }
         if opts.high_contrast {
             cfg.high_contrast = true
@@ -377,10 +583,30 @@ pub fn main() -> u8 {
             }
         }
 
+        let api_cfg = cfg.api_config()
         let app = App.new(cfg, persisted)
         if opts.feed is .Some(f) {
             app.feed = f
         }
+
+        // Hydrate page 1 story cache and recent comments from disk cache.
+        let cache_dir = cache_dir_path()
+        if cache_dir is .Some(dir) {
+            let warm_feeds: [Feed; 4] = [.Hottest, .Newest, .HnTop, .HnNew]
+            for wf in warm_feeds {
+                if load_disk_stories(dir, wf, 1) is .Some(saved) {
+                    app.seed_disk_stories(wf, 1, saved.stories, 120)
+                }
+            }
+            for rk in persisted.recent_story_keys {
+                if main_parse_recent_key(rk) is .Some((rf, rsid)) {
+                    if load_disk_detail(dir, rf, rsid) is .Some(detail) {
+                        app.seed_disk_detail(rk, detail)
+                    }
+                }
+            }
+        }
+        app.enable_background_tasks()
 
         let config = tui.RunConfig {
             alt_screen: true
@@ -394,60 +620,88 @@ pub fn main() -> u8 {
         defer terminal.WakeChannel.close(move wake)
         let inbox = std.sync.Channel.new<Msg>(128)
         defer std.sync.Channel.release(move inbox)
-        let jobs = std.sync.Channel.new<Effect>(64)
-        defer std.sync.Channel.release(move jobs)
+        let io_jobs = std.sync.Channel.new<Effect>(32)
+        defer std.sync.Channel.release(move io_jobs)
+        let bg_jobs = std.sync.Channel.new<Effect>(48)
+        defer std.sync.Channel.release(move bg_jobs)
 
-        let jobs_sink = jobs.sink()
-        defer std.sync.Sink.release(move jobs_sink)
+        let io_sink = io_jobs.sink()
+        defer std.sync.Sink.release(move io_sink)
+        let bg_sink = bg_jobs.sink()
+        defer std.sync.Sink.release(move bg_sink)
 
         let initial_effects = app.start_initial_load()
-        main_dispatch_effects(jobs_sink, move initial_effects)
+        main_dispatch_effects(io_sink, bg_sink, move initial_effects)
 
         let state_path = state_file_path()
+        let in_ssh = main_in_ssh()
+        let in_tmux = (std.sys.Env.var("TMUX") ?? "").len() > 0
         let waker = wake.waker()
         let tick_waker = wake.waker()
 
         let status: i32 = scope {
-            let w1 = fork {
+            let io1 = fork {
                 let out = inbox.sink()
                 defer std.sync.Sink.release(move out)
                 loop {
-                    let next_eff = try jobs.recv()
+                    let next_eff = try io_jobs.recv()
                     match move next_eff {
-                        .Ok(eff) => main_execute_effect(move eff, state_path, out, waker)
+                        .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
                         .Err(_) => break
                     }
                 }
             }
-            let w2 = fork {
+            let io2 = fork {
                 let out = inbox.sink()
                 defer std.sync.Sink.release(move out)
                 loop {
-                    let next_eff = try jobs.recv()
+                    let next_eff = try io_jobs.recv()
                     match move next_eff {
-                        .Ok(eff) => main_execute_effect(move eff, state_path, out, waker)
+                        .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
                         .Err(_) => break
                     }
                 }
             }
-            let w3 = fork {
+            let io3 = fork {
                 let out = inbox.sink()
                 defer std.sync.Sink.release(move out)
                 loop {
-                    let next_eff = try jobs.recv()
+                    let next_eff = try io_jobs.recv()
                     match move next_eff {
-                        .Ok(eff) => main_execute_effect(move eff, state_path, out, waker)
+                        .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
                         .Err(_) => break
                     }
                 }
             }
-            let w4 = fork {
+            let io4 = fork {
                 let out = inbox.sink()
                 defer std.sync.Sink.release(move out)
                 loop {
-                    let next_eff = try jobs.recv()
+                    let next_eff = try io_jobs.recv()
                     match move next_eff {
-                        .Ok(eff) => main_execute_effect(move eff, state_path, out, waker)
+                        .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
+                        .Err(_) => break
+                    }
+                }
+            }
+            let bg1 = fork {
+                let out = inbox.sink()
+                defer std.sync.Sink.release(move out)
+                loop {
+                    let next_eff = try bg_jobs.recv()
+                    match move next_eff {
+                        .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
+                        .Err(_) => break
+                    }
+                }
+            }
+            let bg2 = fork {
+                let out = inbox.sink()
+                defer std.sync.Sink.release(move out)
+                loop {
+                    let next_eff = try bg_jobs.recv()
+                    match move next_eff {
+                        .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
                         .Err(_) => break
                     }
                 }
@@ -471,17 +725,20 @@ pub fn main() -> u8 {
                 wake,
                 inbox,
                 { mut s, mut v => main_draw(mut s, mut v) },
-                { mut s, move msg => main_on_msg(mut s, move msg, jobs_sink) },
-                { mut s, ev, rx => main_on_event(mut s, ev, rx, jobs_sink) },
+                { mut s, move msg => main_on_msg(mut s, move msg, io_sink, bg_sink) },
+                { mut s, ev, rx => main_on_event(mut s, ev, rx, io_sink, bg_sink) },
             )
 
-            std.sync.Channel.close(jobs)
+            std.sync.Channel.close(io_jobs)
+            std.sync.Channel.close(bg_jobs)
             std.sync.Channel.close(inbox)
             std.tasks.Task.cancel(move tick_task)
-            let _ = std.tasks.Task.join(move w1)
-            let _ = std.tasks.Task.join(move w2)
-            let _ = std.tasks.Task.join(move w3)
-            let _ = std.tasks.Task.join(move w4)
+            let _ = std.tasks.Task.join(move io1)
+            let _ = std.tasks.Task.join(move io2)
+            let _ = std.tasks.Task.join(move io3)
+            let _ = std.tasks.Task.join(move io4)
+            let _ = std.tasks.Task.join(move bg1)
+            let _ = std.tasks.Task.join(move bg2)
             exit_code
         }
 

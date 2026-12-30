@@ -635,3 +635,59 @@ test "ui image lightbox overlay renders counter halfblocks caption hints and bac
     assert ta.contains("Image lightbox")
     assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
 }
+
+test "ui parity: source chip profiling code blocks article error and floating toast" {
+    let state = ui_test_make_app()
+    state.profiling = true
+    state.frame_count = 7
+    state.last_load_ms = .Some(33)
+    state.local_filter = "Blood"
+    state.toast_text = "Copied URL"
+    let ta = tui.TestApp.new<Msg>(120, 28)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+
+    assert ta.contains("[L] LOBSTERS")
+    assert ta.contains("SRC:L")
+    assert ta.contains("frames=7")
+    assert ta.contains("last_load=33ms")
+    assert ta.contains("Copied URL")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    // Article error view
+    state.toast_text = ""
+    state.view = .Article
+    state.article = .None
+    state.article_error = "Bot challenge blocked access"
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert ta.contains("Could not load the article.")
+    assert ta.contains("Bot challenge blocked access")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    // Article fenced code block with rail & progressive comments loading bar
+    state.article_error = ""
+    state.article = .Some(ArticleText {
+        title: "Code Blocks"
+        url: "https://example.org/code"
+        text: "# Title\n\n```rust\nfn hello() {}\n```\n\nSee https://blood-lang.org today."
+        word_count: 100
+        read_mins: 1
+    })
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert ta.contains("rust")
+    assert ta.contains("fn hello() {}")
+    assert ta.contains("▎")
+    assert ta.contains("https://blood-lang.org")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    state.view = .Comments
+    state.loading_detail = true
+    state.comments_expected_total = 20
+    state.comments = [
+        Comment { short_id: "c1", comment_plain: "Root 1", score: 5, depth: 0, commenting_user: "alice" },
+        Comment { short_id: "c2", comment_plain: "Root 2", score: 1, depth: 0, commenting_user: "bob" },
+    ]
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert ta.contains("2/20")
+    assert ta.contains("╌")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+}

@@ -483,6 +483,7 @@ pub fn html_to_plain_text(raw: str) -> str {
     let n = raw.len()
     let i: u64 = 0
     let in_pre: u64 = 0
+    let pre_fence_opened = false
     let quote_depth: u64 = 0
     let at_line_start = true
     let prev_ws = true
@@ -662,6 +663,15 @@ pub fn html_to_plain_text(raw: str) -> str {
                     }
                     "pre" => {
                         ensure_blank_line(mut out)
+                        let lang = san_extract_class_lang(raw, i + 1, tag_end)
+                        if in_pre == 0 {
+                            out.push_str("```")
+                            if !lang.is_empty() {
+                                out.push_str(lang)
+                            }
+                            out.push_byte('\n')
+                            pre_fence_opened = true
+                        }
                         in_pre += 1
                         at_line_start = true
                         prev_ws = true
@@ -670,6 +680,13 @@ pub fn html_to_plain_text(raw: str) -> str {
                         if in_pre == 0 && !self_closing {
                             in_inline_code = true
                             code_buf.clear()
+                        } else if in_pre == 1 && pre_fence_opened {
+                            let lang = san_extract_class_lang(raw, i + 1, tag_end)
+                            if !lang.is_empty() && out.len() >= 4 && out.byte(out.len() - 1) == '\n' && out.byte(out.len() - 2) == '`' {
+                                out.truncate(out.len() - 1)
+                                out.push_str(lang)
+                                out.push_byte('\n')
+                            }
                         }
                     }
                     "a" => {
@@ -710,6 +727,11 @@ pub fn html_to_plain_text(raw: str) -> str {
                     "pre" => {
                         if in_pre > 0 {
                             in_pre -= 1
+                            if in_pre == 0 && pre_fence_opened {
+                                ensure_newline(mut out)
+                                out.push_str("```")
+                                pre_fence_opened = false
+                            }
                         }
                         ensure_blank_line(mut out)
                         at_line_start = true
@@ -853,6 +875,93 @@ pub fn extract_web_urls(text: str) -> Vec<ArticleLink> {
         cursor = if end > pos { end } else { pos + 1 }
     }
     links
+}
+
+/// Decodes raw article bytes as UTF-8 when valid, or falls back to
+/// Windows-1252 / ISO-8859-1 so legacy pages never emit U+FFFD replacement chars.
+pub fn decode_windows1252_or_utf8(bytes: [u8]) -> str {
+    if (try std.text.from_utf8_slice(bytes)).ok() is .Some(utf8) {
+        return utf8
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len + bytes.len / 4)
+    let win1252: [u32; 32] = [
+        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+        0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+        0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+        0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+    ]
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b < 0x80 {
+            out.push_byte(b)
+        } else if b <= 0x9F {
+            let cp = win1252[(b - 0x80).to_u64()]
+            let _ = out.push_scalar(cp)
+        } else {
+            let _ = out.push_scalar(b.to_u32())
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn san_extract_class_lang(raw: str, start: u64, end: u64) -> str {
+    let i = start
+    while i < end && san_is_ascii_ws(raw.byte(i)) {
+        i += 1
+    }
+    while i < end && !san_is_ascii_ws(raw.byte(i)) && raw.byte(i) != '/' {
+        i += 1
+    }
+    while i < end {
+        while i < end && (san_is_ascii_ws(raw.byte(i)) || raw.byte(i) == '/') {
+            i += 1
+        }
+        if i >= end { break }
+        let attr_start = i
+        while i < end && !san_is_ascii_ws(raw.byte(i)) && raw.byte(i) != '=' && raw.byte(i) != '/' {
+            i += 1
+        }
+        let attr_end = i
+        let is_class = (attr_end - attr_start == 5) && san_ascii_starts_with_ci(raw, attr_start, "class")
+        while i < end && san_is_ascii_ws(raw.byte(i)) {
+            i += 1
+        }
+        if i < end && raw.byte(i) == '=' {
+            i += 1
+            while i < end && san_is_ascii_ws(raw.byte(i)) {
+                i += 1
+            }
+            if i >= end { break }
+            let q = raw.byte(i)
+            let val_start = i
+            let val_end = i
+            if q == '"' || q == '\'' {
+                i += 1
+                val_start = i
+                while i < end && raw.byte(i) != q { i += 1 }
+                val_end = i
+                if i < end { i += 1 }
+            } else {
+                val_start = i
+                while i < end && !san_is_ascii_ws(raw.byte(i)) && raw.byte(i) != '>' { i += 1 }
+                val_end = i
+            }
+            if is_class {
+                let cls = raw[val_start..val_end].clone()
+                let parts = cls.split(" ")
+                for part in parts {
+                    let pt = part.trim()
+                    if pt.starts_with("language-") && pt.len() > 9 {
+                        return sanitize_single_line(pt[9..].clone())
+                    }
+                    if pt.starts_with("lang-") && pt.len() > 5 {
+                        return sanitize_single_line(pt[5..].clone())
+                    }
+                }
+            }
+        }
+    }
+    ""
 }
 
 /// Counts whitespace-separated words in `text`.
