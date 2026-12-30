@@ -1,7 +1,6 @@
 namespace pincer
 
 priv const API_HN_PAGE_SIZE: u64 = 25
-priv const API_HN_CONCURRENCY: u64 = 12
 priv const API_HN_DEFAULT_MAX_COMMENTS: u64 = 250
 priv const API_HN_MAX_DEPTH: u64 = 24
 priv const API_RSS_MAX_FEEDS: u64 = 20
@@ -21,24 +20,6 @@ priv const API_MIN_REGION_CHARS: u64 = 200
 // ============================================================================
 // Private HTTP, ASCII, Hash, JSON, and HTML helpers (all prefixed `api_`)
 // ============================================================================
-
-priv fn api_default_timeout() -> http.ClientTimeout {
-    http.ClientTimeout {
-        connect_ms: 8_000,
-        headers_ms: 15_000,
-        total_ms: 15_000,
-        idle_ms: 10_000,
-    }
-}
-
-priv fn api_image_timeout() -> http.ClientTimeout {
-    http.ClientTimeout {
-        connect_ms: 8_000,
-        headers_ms: 12_000,
-        total_ms: 12_000,
-        idle_ms: 10_000,
-    }
-}
 
 priv fn api_build_get_request_with_timeout(
     url: str,
@@ -73,54 +54,33 @@ priv fn api_build_get_request_cfg(
     api_build_get_request_with_timeout(url, max_bytes, timeout)
 }
 
-priv fn api_build_get_request(url: str, max_bytes: u64) -> http.ClientRequest {
-    api_build_get_request_with_timeout(url, max_bytes, api_default_timeout())
-}
-
-priv fn api_is_retryable_error(err: ApiError) -> bool {
-    match err {
-        .Network { .. } => true
-        .Http { status, .. } => status == 408 || status == 429 || status >= 500
-        _ => false
+priv fn api_redact_url_for_error(url: str) -> str {
+    let cut = url.len()
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == '?' || b == '#' {
+            cut = i
+            break
+        }
     }
+    url[0..cut].clone()
 }
 
 priv fn api_http_get_cfg(url: str, max_bytes: u64, cfg: ApiRuntimeConfig) -> http.ClientResponse needs { http.Client } fails { ApiError } {
     if url.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
         fail ApiError.InvalidUrl { detail: "URL must start with http:// or https://" }
     }
-    let attempts = std.num.clamp<u64>(cfg.retry_attempts, 1, 5)
-    let last_err = ApiError.Network { detail: "Request failed" }
-    for attempt in 0..attempts {
-        let req = api_build_get_request_cfg(url, max_bytes, cfg)
-        let resp_res = try http.Client.execute(req)
-        match resp_res {
-            .Ok(resp) => {
-                if resp.is_ok() {
-                    return resp
-                }
-                let err = api_detect_http_error(url, resp)
-                if attempt + 1 < attempts && api_is_retryable_error(err) {
-                    last_err = err
-                    continue
-                }
-                fail err
-            }
-            .Err(ce) => {
-                let err = api_map_client_error(ce)
-                if attempt + 1 < attempts && api_is_retryable_error(err) {
-                    last_err = err
-                    continue
-                }
-                fail err
-            }
-        }
+    let req = api_build_get_request_cfg(url, max_bytes, cfg)
+    let resp = http.Client.execute(req) catch { ce => fail api_map_client_error(ce) }
+    if resp.is_ok() {
+        return resp
     }
-    fail last_err
+    fail api_detect_http_error(url, resp)
 }
 
 priv fn api_detect_http_error(url: str, resp: http.ClientResponse) -> ApiError {
     let status = resp.status
+    let safe_url = api_redact_url_for_error(url)
     let cf = api_ascii_lower(resp.header("cf-mitigated") ?? "")
     let waf = resp.header("x-amzn-waf-action") ?? ""
     if cf.contains("challenge") || !waf.is_empty() {
@@ -142,11 +102,11 @@ priv fn api_detect_http_error(url: str, resp: http.ClientResponse) -> ApiError {
         }
     }
     if status == 404 {
-        return ApiError.NotFound { detail: "HTTP 404 for $url" }
+        return ApiError.NotFound { detail: "HTTP 404 for $safe_url" }
     }
     ApiError.Http {
         status,
-        detail: "HTTP $status for $url",
+        detail: "HTTP $status for $safe_url",
     }
 }
 
@@ -163,7 +123,7 @@ priv fn api_map_client_error(err: http.ClientError) -> ApiError {
 }
 
 priv fn api_http_get(url: str, max_bytes: u64) -> http.ClientResponse needs { http.Client } fails { ApiError } {
-    api_http_get_cfg(url, max_bytes, ApiRuntimeConfig { retry_attempts: 1 })?
+    api_http_get_cfg(url, max_bytes, ApiRuntimeConfig {})?
 }
 
 priv fn api_ascii_lower_byte(b: u8) -> u8 {
@@ -407,47 +367,63 @@ pub fn interleave_stories(a: Vec<Story>, b: Vec<Story>) -> Vec<Story> {
 // 1. Top-level dispatcher
 // ============================================================================
 
-/// Fetches stories for the selected feed tab, falling back to page 1 when a
-/// requested page > 1 returns empty or HTTP 404.
-pub fn fetch_stories_with_fallback(
+/// Fetches stories for the selected feed tab using `cfg`, falling back to
+/// page 1 when a requested page > 1 returns empty or HTTP 404.
+pub fn fetch_stories_with_fallback_cfg(
     feed: Feed,
     page: u64,
     rss_feeds: Vec<RssFeedSource>,
+    cfg: ApiRuntimeConfig,
 ) -> (u64, bool, Vec<Story>) needs { http.Client } fails { ApiError } {
     if page <= 1 {
-        return (1, false, fetch_stories(feed, 1, rss_feeds)?)
+        return (1, false, fetch_stories_cfg(feed, 1, rss_feeds, cfg)?)
     }
-    let res = try fetch_stories(feed, page, rss_feeds)
+    let res = try fetch_stories_cfg(feed, page, rss_feeds, cfg)
     match res {
         .Ok(stories) => {
             if stories.is_empty() {
-                return (1, true, fetch_stories(feed, 1, rss_feeds)?)
+                return (1, true, fetch_stories_cfg(feed, 1, rss_feeds, cfg)?)
             }
             return (page, false, stories.clone())
         }
         .Err(.NotFound { .. }) | .Err(.Http { status: 404, .. }) => {
-            return (1, true, fetch_stories(feed, 1, rss_feeds)?)
+            return (1, true, fetch_stories_cfg(feed, 1, rss_feeds, cfg)?)
         }
         .Err(e) => fail e.clone()
     }
 }
 
-/// Fetches stories for the selected feed tab.
-pub fn fetch_stories(feed: Feed, page: u64, rss_feeds: Vec<RssFeedSource>) -> Vec<Story> needs { http.Client } fails { ApiError } {
+/// Fetches stories for the selected feed tab, falling back to page 1 when a
+/// requested page > 1 returns empty or HTTP 404.
+priv fn fetch_stories_with_fallback(
+    feed: Feed,
+    page: u64,
+    rss_feeds: Vec<RssFeedSource>,
+) -> (u64, bool, Vec<Story>) needs { http.Client } fails { ApiError } {
+    fetch_stories_with_fallback_cfg(feed, page, rss_feeds, ApiRuntimeConfig {})?
+}
+
+/// Fetches stories for the selected feed tab using `cfg`.
+pub fn fetch_stories_cfg(feed: Feed, page: u64, rss_feeds: Vec<RssFeedSource>, cfg: ApiRuntimeConfig) -> Vec<Story> needs { http.Client } fails { ApiError } {
     match feed {
-        .All => fetch_all_stories(page)?
-        .Hottest | .Newest => fetch_lobsters_stories(feed, page)?
-        .HnTop | .HnNew | .HnAsk | .HnShow => fetch_hn_stories(feed, page)?
-        .Rss => fetch_rss_stories(rss_feeds)?
+        .All => fetch_all_stories_cfg(page, cfg)?
+        .Hottest | .Newest => fetch_lobsters_stories_cfg(feed, page, cfg)?
+        .HnTop | .HnNew | .HnAsk | .HnShow => fetch_hn_stories_cfg(feed, page, cfg)?
+        .Rss => fetch_rss_stories_cfg(rss_feeds, cfg)?
     }
+}
+
+/// Fetches stories for the selected feed tab.
+priv fn fetch_stories(feed: Feed, page: u64, rss_feeds: Vec<RssFeedSource>) -> Vec<Story> needs { http.Client } fails { ApiError } {
+    fetch_stories_cfg(feed, page, rss_feeds, ApiRuntimeConfig {})?
 }
 
 // ============================================================================
 // 2. Lobsters provider
 // ============================================================================
 
-/// Fetches a page of stories from Lobste.rs (`Hottest` or `Newest`).
-pub fn fetch_lobsters_stories(feed: Feed, page: u64) -> Vec<Story> needs { http.Client } fails { ApiError } {
+/// Fetches a page of stories from Lobste.rs (`Hottest` or `Newest`) using `cfg`.
+pub fn fetch_lobsters_stories_cfg(feed: Feed, page: u64, cfg: ApiRuntimeConfig) -> Vec<Story> needs { http.Client } fails { ApiError } {
     let url = match feed {
         .Newest => if page <= 1 {
             "https://lobste.rs/newest.json"
@@ -460,7 +436,7 @@ pub fn fetch_lobsters_stories(feed: Feed, page: u64) -> Vec<Story> needs { http.
             "https://lobste.rs/page/$page.json"
         }
     }
-    let resp = api_http_get(url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES)?
+    let resp = api_http_get_cfg(url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES, cfg)?
     let root = std.json.Cursor.new(resp.bytes())
     let root_kind = root.kind() catch { _ => fail ApiError.Parse { detail: "Invalid Lobsters JSON response" } }
     if !(root_kind is .Array) {
@@ -511,15 +487,20 @@ pub fn fetch_lobsters_stories(feed: Feed, page: u64) -> Vec<Story> needs { http.
     stories
 }
 
+/// Fetches a page of stories from Lobste.rs (`Hottest` or `Newest`).
+pub fn fetch_lobsters_stories(feed: Feed, page: u64) -> Vec<Story> needs { http.Client } fails { ApiError } {
+    fetch_lobsters_stories_cfg(feed, page, ApiRuntimeConfig {})?
+}
+
 // ============================================================================
 // 3. Hacker News provider
 // ============================================================================
 
-/// Fetches a page of 25 stories from Hacker News Firebase API in parallel.
-pub fn fetch_hn_stories(feed: Feed, page: u64) -> Vec<Story> needs { http.Client } fails { ApiError } {
+/// Fetches a page of 25 stories from Hacker News Firebase API in parallel using `cfg`.
+pub fn fetch_hn_stories_cfg(feed: Feed, page: u64, cfg: ApiRuntimeConfig) -> Vec<Story> needs { http.Client } fails { ApiError } {
     let endpoint = feed.hn_endpoint()
     let list_url = "https://hacker-news.firebaseio.com/v0/$endpoint.json"
-    let resp = api_http_get(list_url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES)?
+    let resp = api_http_get_cfg(list_url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES, cfg)?
     let root = std.json.Cursor.new(resp.bytes())
     let root_kind = root.kind() catch { _ => fail ApiError.Parse { detail: "Invalid HN story ID list JSON" } }
     if !(root_kind is .Array) {
@@ -545,10 +526,11 @@ pub fn fetch_hn_stories(feed: Feed, page: u64) -> Vec<Story> needs { http.Client
     for i in start..end {
         let id = ids[i]
         let item_url = "https://hacker-news.firebaseio.com/v0/item/$id.json"
-        reqs.push(api_build_get_request(item_url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES))
+        reqs.push(api_build_get_request_cfg(item_url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES, cfg))
     }
 
-    let results = http.Client.execute_all(reqs.view_of(), API_HN_CONCURRENCY)
+    let concurrency = std.num.clamp<u64>(cfg.hn_comments_fetch_concurrency, 1, 24)
+    let results = http.Client.execute_all(reqs.view_of(), concurrency)
     let stories: Vec<Story> = []
     for i in 0..results.len() {
         if results.get_view(i) is .Some(res) {
@@ -567,21 +549,32 @@ pub fn fetch_hn_stories(feed: Feed, page: u64) -> Vec<Story> needs { http.Client
     stories
 }
 
+/// Fetches a page of 25 stories from Hacker News Firebase API in parallel.
+pub fn fetch_hn_stories(feed: Feed, page: u64) -> Vec<Story> needs { http.Client } fails { ApiError } {
+    fetch_hn_stories_cfg(feed, page, ApiRuntimeConfig {})?
+}
+
 // ============================================================================
 // 4. Unified All feed (interleaved + fail-soft)
 // ============================================================================
 
-/// Fetches Lobsters Hottest and HN Top and interleaves them 1-by-1.
+/// Fetches Lobsters Hottest and HN Top using `cfg` and interleaves them 1-by-1.
 /// Fail-soft: returns the surviving provider's stories if one fails.
-pub fn fetch_all_stories(page: u64) -> Vec<Story> needs { http.Client } fails { ApiError } {
-    let lob_res = try fetch_lobsters_stories(.Hottest, page)
-    let hn_res = try fetch_hn_stories(.HnTop, page)
+pub fn fetch_all_stories_cfg(page: u64, cfg: ApiRuntimeConfig) -> Vec<Story> needs { http.Client } fails { ApiError } {
+    let lob_res = try fetch_lobsters_stories_cfg(.Hottest, page, cfg)
+    let hn_res = try fetch_hn_stories_cfg(.HnTop, page, cfg)
     match (lob_res, hn_res) {
         (.Ok(lob), .Ok(hn)) => interleave_stories(lob, hn)
         (.Ok(lob), .Err(_)) => lob
         (.Err(_), .Ok(hn)) => hn
         (.Err(e), .Err(_)) => fail e
     }
+}
+
+/// Fetches Lobsters Hottest and HN Top and interleaves them 1-by-1.
+/// Fail-soft: returns the surviving provider's stories if one fails.
+priv fn fetch_all_stories(page: u64) -> Vec<Story> needs { http.Client } fails { ApiError } {
+    fetch_all_stories_cfg(page, ApiRuntimeConfig {})?
 }
 
 // ============================================================================
@@ -904,8 +897,8 @@ pub fn parse_rss_or_atom_xml(xml_bytes: [u8], feed_name: str, base_url: str) -> 
 // 6. RSS / Atom multi-feed fetcher
 // ============================================================================
 
-/// Fetches up to 20 RSS/Atom feeds in parallel and interleaves their stories.
-pub fn fetch_rss_stories(feeds: Vec<RssFeedSource>) -> Vec<Story> needs { http.Client } fails { ApiError } {
+/// Fetches up to 20 RSS/Atom feeds in parallel using `cfg` and interleaves their stories.
+pub fn fetch_rss_stories_cfg(feeds: Vec<RssFeedSource>, cfg: ApiRuntimeConfig) -> Vec<Story> needs { http.Client } fails { ApiError } {
     if feeds.is_empty() {
         return []
     }
@@ -915,9 +908,9 @@ pub fn fetch_rss_stories(feeds: Vec<RssFeedSource>) -> Vec<Story> needs { http.C
     for i in 0..limit {
         let src = feeds[i]
         let u = src.url.trim()
-        if !u.is_empty() {
+        if !u.is_empty() && (u.starts_with("https://") || u.starts_with("http://")) {
             active_feeds.push(src.clone())
-            reqs.push(api_build_get_request(u, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES))
+            reqs.push(api_build_get_request_cfg(u, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES, cfg))
         }
     }
     if reqs.is_empty() {
@@ -941,9 +934,10 @@ pub fn fetch_rss_stories(feeds: Vec<RssFeedSource>) -> Vec<Story> needs { http.C
                             per_feed.push(items)
                         }
                     } else if first_err is .None {
+                        let safe_url = api_redact_url_for_error(active_feeds[i].url)
                         first_err = .Some(ApiError.Http {
                             status: resp.status,
-                            detail: "HTTP ${resp.status} for ${active_feeds[i].url}",
+                            detail: "HTTP ${resp.status} for $safe_url",
                         })
                     }
                 }
@@ -980,12 +974,17 @@ pub fn fetch_rss_stories(feeds: Vec<RssFeedSource>) -> Vec<Story> needs { http.C
     out
 }
 
+/// Fetches up to 20 RSS/Atom feeds in parallel and interleaves their stories.
+priv fn fetch_rss_stories(feeds: Vec<RssFeedSource>) -> Vec<Story> needs { http.Client } fails { ApiError } {
+    fetch_rss_stories_cfg(feeds, ApiRuntimeConfig {})?
+}
+
 // ============================================================================
 // 7. Algolia HN Search
 // ============================================================================
 
-/// Searches Hacker News stories via the Algolia Search API.
-pub fn search_hn_algolia(query: str) -> Vec<Story> needs { http.Client } fails { ApiError } {
+/// Searches Hacker News stories via the Algolia Search API using `cfg`.
+pub fn search_hn_algolia_cfg(query: str, cfg: ApiRuntimeConfig) -> Vec<Story> needs { http.Client } fails { ApiError } {
     let trimmed = query.trim()
     if trimmed.is_empty() {
         return []
@@ -993,7 +992,7 @@ pub fn search_hn_algolia(query: str) -> Vec<Story> needs { http.Client } fails {
     let url: str = "https://hn.algolia.com/api/v1/search?tags=story&hitsPerPage=25&query="
     std.url.encode_form(mut url, trimmed)
 
-    let resp = api_http_get(url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES)?
+    let resp = api_http_get_cfg(url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES, cfg)?
     let root = std.json.Cursor.new(resp.bytes())
     let root_kind = root.kind() catch { _ => fail ApiError.Parse { detail: "Invalid Algolia JSON response" } }
     if !(root_kind is .Object) {
@@ -1046,6 +1045,11 @@ pub fn search_hn_algolia(query: str) -> Vec<Story> needs { http.Client } fails {
         })
     }
     stories
+}
+
+/// Searches Hacker News stories via the Algolia Search API.
+pub fn search_hn_algolia(query: str) -> Vec<Story> needs { http.Client } fails { ApiError } {
+    search_hn_algolia_cfg(query, ApiRuntimeConfig {})?
 }
 
 // ============================================================================
@@ -1119,9 +1123,9 @@ priv fn api_emit_hn_comments_dfs(
     }
 }
 
-priv fn api_fetch_lobsters_detail(short_id: str, max_comments: u64) -> StoryDetail needs { http.Client } fails { ApiError } {
+priv fn api_fetch_lobsters_detail(short_id: str, max_comments: u64, cfg: ApiRuntimeConfig) -> StoryDetail needs { http.Client } fails { ApiError } {
     let url = "https://lobste.rs/s/$short_id.json"
-    let resp = api_http_get(url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES)?
+    let resp = api_http_get_cfg(url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES, cfg)?
     let root = std.json.Cursor.new(resp.bytes())
     let rk = root.kind() catch { _ => fail ApiError.Parse { detail: "Invalid Lobsters story detail JSON" } }
     if !(rk is .Object) {
@@ -1179,10 +1183,11 @@ priv fn api_fetch_lobsters_detail(short_id: str, max_comments: u64) -> StoryDeta
     }
 }
 
-priv fn api_fetch_hn_detail(short_id: str, max_comments: u64) -> StoryDetail needs { http.Client } fails { ApiError } {
+priv fn api_fetch_hn_detail(short_id: str, max_comments: u64, cfg: ApiRuntimeConfig) -> StoryDetail needs { http.Client } fails { ApiError } {
     let limit: u64 = if max_comments == 0 { API_HN_DEFAULT_MAX_COMMENTS } else { max_comments }
+    let concurrency = std.num.clamp<u64>(cfg.hn_comments_fetch_concurrency, 1, 24)
     let story_url = "https://hacker-news.firebaseio.com/v0/item/$short_id.json"
-    let resp = api_http_get(story_url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES)?
+    let resp = api_http_get_cfg(story_url, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES, cfg)?
     let root = std.json.Cursor.new(resp.bytes())
     let rk = root.kind() catch { _ => fail ApiError.Parse { detail: "Invalid HN story detail JSON" } }
     if !(rk is .Object) {
@@ -1221,16 +1226,17 @@ priv fn api_fetch_hn_detail(short_id: str, max_comments: u64) -> StoryDetail nee
             fetched += 1
             let cid = item.id
             batch_items.push(item)
-            reqs.push(api_build_get_request(
+            reqs.push(api_build_get_request_cfg(
                 "https://hacker-news.firebaseio.com/v0/item/$cid.json",
                 http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES,
+                cfg,
             ))
         }
         if reqs.is_empty() {
             break
         }
 
-        let results = http.Client.execute_all(reqs.view_of(), API_HN_CONCURRENCY)
+        let results = http.Client.execute_all(reqs.view_of(), concurrency)
         let next_frontier: Vec<ApiHnFrontierItem> = []
 
         for i in 0..results.len() {
@@ -1432,16 +1438,21 @@ pub fn fetch_hn_detail_progressive(
     }
 }
 
-/// Fetches story details and threaded comments for Lobsters or Hacker News.
-pub fn fetch_story_detail(feed: Feed, short_id: str, max_comments: u64) -> StoryDetail needs { http.Client } fails { ApiError } {
+/// Fetches story details and threaded comments for Lobsters or Hacker News using `cfg`.
+pub fn fetch_story_detail_cfg(feed: Feed, short_id: str, max_comments: u64, cfg: ApiRuntimeConfig) -> StoryDetail needs { http.Client } fails { ApiError } {
     if !is_valid_short_id(short_id) {
         fail ApiError.InvalidUrl { detail: "Invalid story short_id: $short_id" }
     }
     match feed.source() {
-        .Some(.Lobsters) => api_fetch_lobsters_detail(short_id, max_comments)?
-        .Some(.HackerNews) => api_fetch_hn_detail(short_id, max_comments)?
+        .Some(.Lobsters) => api_fetch_lobsters_detail(short_id, max_comments, cfg)?
+        .Some(.HackerNews) => api_fetch_hn_detail(short_id, max_comments, cfg)?
         .Some(.Rss) | .None => StoryDetail {}
     }
+}
+
+/// Fetches story details and threaded comments for Lobsters or Hacker News.
+priv fn fetch_story_detail(feed: Feed, short_id: str, max_comments: u64) -> StoryDetail needs { http.Client } fails { ApiError } {
+    fetch_story_detail_cfg(feed, short_id, max_comments, ApiRuntimeConfig {})?
 }
 
 // ============================================================================
@@ -2251,11 +2262,12 @@ priv fn fetch_article(url: str, fallback_title: str, self_text: str) -> ArticleT
 }
 
 /// Fetches and extracts readable article text, preferring external `pdftotext`
-/// for PDFs (for CMap/Unicode fidelity) with automatic fallback to built-in `pkg/pdf`.
-pub fn fetch_article_with_pdf_fallback(
+/// for PDFs (for CMap/Unicode fidelity) with automatic fallback to built-in `pkg/pdf`, using `cfg`.
+pub fn fetch_article_with_pdf_fallback_cfg(
     url: str,
     fallback_title: str,
     self_text: str,
+    cfg: ApiRuntimeConfig,
 ) -> ArticleText needs { http.Client, std.sys.Process } fails { ApiError } {
     let clean_fallback = sanitize_single_line(fallback_title)
     let clean_url = sanitize_single_line(url)
@@ -2268,7 +2280,7 @@ pub fn fetch_article_with_pdf_fallback(
         api_validate_article_url_ext(clean_url)?
     }
 
-    let resp = api_http_get(clean_url, API_ARTICLE_MAX_BYTES)?
+    let resp = api_http_get_cfg(clean_url, API_ARTICLE_MAX_BYTES, cfg)?
     let content_type = api_ascii_lower(resp.header("content-type") ?? "")
     let body_bytes = resp.bytes()
 
@@ -2281,6 +2293,16 @@ pub fn fetch_article_with_pdf_fallback(
     }
 
     api_extract_non_pdf_article(clean_url, clean_fallback, content_type, body_bytes)?
+}
+
+/// Fetches and extracts readable article text, preferring external `pdftotext`
+/// for PDFs (for CMap/Unicode fidelity) with automatic fallback to built-in `pkg/pdf`.
+pub fn fetch_article_with_pdf_fallback(
+    url: str,
+    fallback_title: str,
+    self_text: str,
+) -> ArticleText needs { http.Client, std.sys.Process } fails { ApiError } {
+    fetch_article_with_pdf_fallback_cfg(url, fallback_title, self_text, ApiRuntimeConfig {})?
 }
 
 // ============================================================================
@@ -2337,20 +2359,27 @@ pub fn decode_bounded_image(bytes: [u8], url: str, alt: str) -> DecodedImage fai
     }
 }
 
-/// Fetches an HTTP(S) article image (max 5 MiB, 12s timeout) and decodes it
+/// Fetches an HTTP(S) article image (max 5 MiB) using `cfg` and decodes it
 /// into a bounded RGBA8 image.
-pub fn fetch_article_image(url: str, alt: str) -> DecodedImage needs { http.Client } fails { ApiError } {
+pub fn fetch_article_image_cfg(url: str, alt: str, cfg: ApiRuntimeConfig) -> DecodedImage needs { http.Client } fails { ApiError } {
     let clean_url = sanitize_single_line(url)
     if clean_url.is_empty() || (!clean_url.starts_with("https://") && !clean_url.starts_with("http://")) {
         fail ApiError.InvalidUrl { detail: "Image URL must start with http:// or https://" }
     }
-    let req = api_build_get_request_with_timeout(clean_url, API_IMAGE_MAX_BYTES, api_image_timeout())
+    let req = api_build_get_request_cfg(clean_url, API_IMAGE_MAX_BYTES, cfg)
     let resp = http.Client.execute(req) catch { e => fail api_map_client_error(e) }
     if !resp.is_ok() {
+        let safe_url = api_redact_url_for_error(clean_url)
         fail ApiError.Http {
             status: resp.status,
-            detail: "HTTP ${resp.status} for $clean_url",
+            detail: "HTTP ${resp.status} for $safe_url",
         }
     }
     decode_bounded_image(resp.body.view_of(), clean_url, alt)?
+}
+
+/// Fetches an HTTP(S) article image (max 5 MiB, 12s timeout) and decodes it
+/// into a bounded RGBA8 image.
+priv fn fetch_article_image(url: str, alt: str) -> DecodedImage needs { http.Client } fails { ApiError } {
+    fetch_article_image_cfg(url, alt, ApiRuntimeConfig {})?
 }

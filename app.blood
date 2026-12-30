@@ -742,6 +742,10 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
             app.last_load_ms = .Some(ms)
             []
         }
+        .ClipboardOsc52 { label, .. } => {
+            app_set_toast(mut app, "✓ Copied $label", false)
+            []
+        }
         .ActionToast { text, is_error } => {
             app_set_toast(mut app, text, is_error)
             []

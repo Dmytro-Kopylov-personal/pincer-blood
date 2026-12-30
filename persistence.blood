@@ -257,13 +257,64 @@ pub fn parse_config_json(raw: str, record_warnings: bool) -> UserConfig {
     cfg
 }
 
+priv fn per_read_regular_file(path: str, max_bytes: u64) -> Result<str, u8> needs { std.sys.Fs } {
+    // 1 = missing / IO / non-regular file, 2 = invalid UTF-8, 3 = exceeds max_bytes
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return .Err(1)
+    }
+    if !(st.kind is .File) {
+        return .Err(1)
+    }
+    if st.len > max_bytes {
+        return .Err(3)
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err(1)
+        std.Malformed { .. } => return .Err(2)
+    }
+    if raw.len() > max_bytes {
+        return .Err(3)
+    }
+    .Ok(raw)
+}
+
+priv fn per_sanitize_tags(tags: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for tg in tags {
+        let clean = sanitize_single_line(tg)
+        if !clean.is_empty() {
+            out.push(clean)
+            if out.len() >= 20 { break }
+        }
+    }
+    out
+}
+
+priv fn per_sanitize_story(s: Story, override_feed: Option<Feed>) -> Option<Story> {
+    if !is_valid_short_id(s.short_id) {
+        return .None
+    }
+    let sf = match override_feed {
+        .Some(f) => f
+        .None => s.feed
+    }
+    .Some(Story {
+        short_id: sanitize_single_line(s.short_id)
+        title: sanitize_single_line(s.title)
+        url: sanitize_single_line(s.url)
+        score: s.score
+        comment_count: s.comment_count
+        tags: per_sanitize_tags(s.tags)
+        submitter_user: sanitize_single_line(s.submitter_user)
+        comments_url: sanitize_single_line(s.comments_url)
+        description_plain: sanitize_multiline(s.description_plain)
+        feed: sf
+    })
+}
+
 /// Load user configuration from `path`, returning defaults on missing file or parse failure.
 priv fn load_config_from(path: str) -> UserConfig needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => return UserConfig {}
-        std.Malformed { .. } => return UserConfig {}
-    }
-    if raw.len() > MAX_CONFIG_FILE_BYTES {
+    let .Ok(raw) = per_read_regular_file(path, MAX_CONFIG_FILE_BYTES) else {
         return UserConfig {}
     }
     parse_config_json(raw, false)
@@ -271,18 +322,19 @@ priv fn load_config_from(path: str) -> UserConfig needs { std.sys.Fs } {
 
 /// Load user configuration with validation warnings collected in `cfg.warnings`.
 pub fn load_config_report_from(path: str) -> UserConfig needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => return UserConfig {}
-        std.Malformed { .. } => {
+    let raw = match per_read_regular_file(path, MAX_CONFIG_FILE_BYTES) {
+        .Ok(text) => text
+        .Err(2) => {
             let c = UserConfig {}
             c.warnings.push("Config warning: invalid UTF-8 in config file")
             return c
         }
-    }
-    if raw.len() > MAX_CONFIG_FILE_BYTES {
-        let c = UserConfig {}
-        c.warnings.push("Config warning: config file exceeds size limit")
-        return c
+        .Err(3) => {
+            let c = UserConfig {}
+            c.warnings.push("Config warning: config file exceeds size limit")
+            return c
+        }
+        .Err(_) => return UserConfig {}
     }
     parse_config_json(raw, true)
 }
@@ -432,15 +484,47 @@ pub fn load_config() -> UserConfig needs { std.sys.Fs, std.sys.Env } {
 
 /// Load persisted state from `path`, returning defaults on missing file or parse failure.
 pub fn load_state_from(path: str) -> PersistedState needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => return PersistedState {}
-        std.Malformed { .. } => return PersistedState {}
-    }
-    if raw.len() > MAX_STATE_FILE_BYTES {
+    let .Ok(raw) = per_read_regular_file(path, MAX_STATE_FILE_BYTES) else {
         return PersistedState {}
     }
-    std.json.decode<PersistedState>(raw) catch {
-        std.json.Bad { .. } => PersistedState {}
+    let decoded = std.json.decode<PersistedState>(raw) catch {
+        std.json.Bad { .. } => return PersistedState {}
+    }
+    let clean_bookmarks: Vec<Story> = []
+    for bm in decoded.bookmarks {
+        if per_sanitize_story(bm, .None) is .Some(clean_bm) {
+            clean_bookmarks.push(clean_bm)
+        }
+    }
+    let clean_read_keys: Vec<str> = []
+    for rk in decoded.read_keys {
+        let c = sanitize_single_line(rk)
+        if !c.is_empty() {
+            clean_read_keys.push(c)
+        }
+    }
+    let clean_recent: Vec<str> = []
+    for rk in decoded.recent_story_keys {
+        let c = sanitize_single_line(rk)
+        if !c.is_empty() {
+            clean_recent.push(c)
+        }
+    }
+    PersistedState {
+        feed: decoded.feed
+        page: decoded.page
+        selected: decoded.selected
+        selected_story: sanitize_single_line(decoded.selected_story)
+        recent_story_keys: clean_recent
+        theme: decoded.theme
+        density: decoded.density
+        nav_mode: decoded.nav_mode
+        split_pane: decoded.split_pane
+        hide_read: decoded.hide_read
+        high_contrast: decoded.high_contrast
+        inline_images: decoded.inline_images
+        read_keys: clean_read_keys
+        bookmarks: clean_bookmarks
     }
 }
 
@@ -565,33 +649,19 @@ pub fn save_disk_stories(
 /// Loads a story page from disk cache, validating story IDs and sanitizing fields.
 pub fn load_disk_stories(cache_dir: str, feed: Feed, page: u64) -> Option<SavedDiskStories> needs { std.sys.Fs } {
     let path = disk_stories_path(cache_dir, feed, page)
-    let raw = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => return .None
-        std.Malformed { .. } => return .None
-    }
-    if raw.len() > MAX_DISK_CACHE_FILE_BYTES {
+    let .Ok(raw) = per_read_regular_file(path, MAX_DISK_CACHE_FILE_BYTES) else {
         return .None
     }
     let saved = std.json.decode<SavedDiskStories>(raw) catch {
         std.json.Bad { .. } => return .None
     }
     let clean: Vec<Story> = []
+    let override_feed: Option<Feed> = if feed == .All { .None } else { .Some(feed) }
     for s in saved.stories {
-        if !is_valid_short_id(s.short_id) { continue }
-        let sf = if feed == .All { s.feed } else { feed }
-        clean.push(Story {
-            short_id: sanitize_single_line(s.short_id)
-            title: sanitize_single_line(s.title)
-            url: sanitize_single_line(s.url)
-            score: s.score
-            comment_count: s.comment_count
-            tags: s.tags.clone()
-            submitter_user: sanitize_single_line(s.submitter_user)
-            comments_url: sanitize_single_line(s.comments_url)
-            description_plain: sanitize_multiline(s.description_plain)
-            feed: sf
-        })
-        if clean.len() >= MAX_DISK_CACHED_STORIES { break }
+        if per_sanitize_story(s, override_feed) is .Some(cs) {
+            clean.push(cs)
+            if clean.len() >= MAX_DISK_CACHED_STORIES { break }
+        }
     }
     .Some(SavedDiskStories {
         stories: clean
@@ -623,11 +693,7 @@ pub fn save_disk_detail(
 /// Loads story detail/comments from disk cache, validating IDs and sanitizing fields.
 pub fn load_disk_detail(cache_dir: str, feed: Feed, short_id: str) -> Option<StoryDetail> needs { std.sys.Fs } {
     let .Some(path) = disk_detail_path(cache_dir, feed, short_id) else { return .None }
-    let raw = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => return .None
-        std.Malformed { .. } => return .None
-    }
-    if raw.len() > MAX_DISK_CACHE_FILE_BYTES {
+    let .Ok(raw) = per_read_regular_file(path, MAX_DISK_CACHE_FILE_BYTES) else {
         return .None
     }
     let saved = std.json.decode<SavedDiskDetail>(raw) catch {

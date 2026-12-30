@@ -756,3 +756,31 @@ test "fetch_hn_detail_progressive emits intermediate snapshot" {
         assert detail.comments.len() == 3
     }
 }
+
+test "rss cfg validates schemes and redacts query tokens in errors" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/private.xml", 500, "boom")
+        let feeds: Vec<RssFeedSource> = [
+            RssFeedSource { name: "Bad", url: "file:///etc/passwd" },
+            RssFeedSource { name: "Priv", url: "https://feeds.example/private.xml?token=supersecret" },
+        ]
+        let res = try fetch_rss_stories_cfg(feeds, ApiRuntimeConfig {
+            connect_timeout_ms: 2_000
+            request_timeout_ms: 4_000
+        })
+        match res {
+            .Err(err) => {
+                let msg = err.message()
+                assert msg.contains("https://feeds.example/private.xml")
+                assert !msg.contains("supersecret")
+                assert !msg.contains("token=")
+            }
+            .Ok(_) => assert false
+        }
+        // Only non-http(s) feeds return empty without error
+        let only_bad = fetch_rss_stories_cfg([
+            RssFeedSource { name: "File", url: "file:///etc/passwd" },
+        ], ApiRuntimeConfig {})?
+        assert only_bad.is_empty()
+    }
+}

@@ -342,3 +342,50 @@ test "disk cache roundtrip traversal protection and pruning" {
         assert remaining.len() <= 2
     }
 }
+
+test "load_state_from and load_disk_stories sanitize bookmarks tags and invalid ids" {
+    provide { std.sys.MemFs } {
+        let state_path = "/virtual/state/sanitized.json"
+        let dirty = PersistedState {
+            selected_story: "hn:\x1b[31m42\x1b[0m"
+            read_keys: ["hn:1\x1b[0m", ""]
+            recent_story_keys: ["hn:2\x1b[2J"]
+            bookmarks: [
+                Story {
+                    short_id: "b1"
+                    title: "Saved \x1b[32mTitle\x1b[0m"
+                    url: "https://example.com/\x1b[31mx"
+                    tags: ["rust\x1b[33m", ""]
+                    submitter_user: "alice\x1b[0m"
+                    feed: .Hottest
+                },
+                Story {
+                    short_id: "../bad"
+                    title: "Drop Me"
+                    feed: .Hottest
+                },
+            ]
+        }
+        save_state_to(state_path, dirty)?
+        let loaded = load_state_from(state_path)
+        assert loaded.selected_story == "hn:42"
+        assert loaded.read_keys.len() == 1
+        assert loaded.read_keys[0] == "hn:1"
+        assert loaded.recent_story_keys.len() == 1
+        assert loaded.recent_story_keys[0] == "hn:2"
+        assert loaded.bookmarks.len() == 1
+        assert loaded.bookmarks[0].short_id == "b1"
+        assert loaded.bookmarks[0].title == "Saved Title"
+        assert loaded.bookmarks[0].tags.len() == 1
+        assert loaded.bookmarks[0].tags[0] == "rust"
+        assert loaded.bookmarks[0].submitter_user == "alice"
+
+        let cache_dir = "/virtual/cache/sanitized"
+        save_disk_stories(cache_dir, .Hottest, 1, [
+            Story { short_id: "d1", title: "Disk", tags: ["sec\x1b[31m"], feed: .Hottest },
+        ], 1234)?
+        let .Some(saved) = load_disk_stories(cache_dir, .Hottest, 1) else { assert false; return }
+        assert saved.stories.len() == 1
+        assert saved.stories[0].tags[0] == "sec"
+    }
+}

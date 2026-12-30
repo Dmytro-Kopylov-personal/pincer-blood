@@ -56,9 +56,15 @@ priv fn main_is_safe_http_url(url: str) -> bool {
     if !(url.starts_with("https://") || url.starts_with("http://")) { return false }
     for i in 0..url.len() {
         let b = url.byte(i)
-        if b < 0x21 || b == 0x7f { return false }
+        if b < 0x21 || b >= 0x7f { return false }
+        if b == '"' || b == '<' || b == '>' || b == '`' || b == '^' || b == '|' {
+            return false
+        }
     }
-    true
+    match try std.url.parse(url) {
+        .Ok(u) => !u.host.is_empty()
+        .Err(_) => false
+    }
 }
 
 priv fn main_open_browser(url: str) -> Result<(), str> needs { std.sys.Process } {
@@ -68,13 +74,13 @@ priv fn main_open_browser(url: str) -> Result<(), str> needs { std.sys.Process }
     let program = if std.os.target() is .MacOs {
         "open"
     } else if std.os.target() is .Windows {
-        "cmd"
+        "rundll32.exe"
     } else {
         "xdg-open"
     }
     let cmd = std.sys.command(program)
     if std.os.target() is .Windows {
-        cmd.args = ["/c", "start", "", url.clone()]
+        cmd.args = ["url.dll,FileProtocolHandler", url.clone()]
     } else {
         cmd.args = [url.clone()]
     }
@@ -119,41 +125,20 @@ priv fn main_in_ssh() -> bool needs { std.sys.Env } {
         || (std.sys.Env.var("SSH_CLIENT") ?? "").len() > 0
 }
 
-priv fn main_write_osc52(text: str, in_tmux: bool) -> bool needs { std.sys.Stdio } {
-    let mux = if in_tmux { terminal.Mux.Tmux } else { terminal.Mux.None }
-    let seq = terminal.clip_seq_for(text, mux)
-    (try std.sys.Stdio.write_out(seq)).is_ok()
-}
-
-priv fn main_copy_clipboard(text: str, in_ssh: bool, in_tmux: bool) -> Result<(), str> needs { std.sys.Process, std.sys.Stdio } {
-    if text.is_empty() {
-        return .Err("Nothing to copy")
+priv fn main_copy_native_clipboard(text: str) -> bool needs { std.sys.Process } {
+    if std.os.target() is .MacOs {
+        return main_copy_with_program("pbcopy", [], text)
     }
-    if !in_ssh {
-        if std.os.target() is .MacOs {
-            if main_copy_with_program("pbcopy", [], text) {
-                return .Ok(())
-            }
-        } else if std.os.target() is .Windows {
-            if main_copy_with_program("clip", [], text) {
-                return .Ok(())
-            }
-        } else {
-            if main_copy_with_program("wl-copy", [], text) {
-                return .Ok(())
-            }
-            if main_copy_with_program("xclip", ["-selection", "clipboard"], text) {
-                return .Ok(())
-            }
-            if main_copy_with_program("xsel", ["--clipboard", "--input"], text) {
-                return .Ok(())
-            }
-        }
+    if std.os.target() is .Windows {
+        return main_copy_with_program("clip", [], text)
     }
-    if main_write_osc52(text, in_tmux) {
-        return .Ok(())
+    if main_copy_with_program("wl-copy", [], text) {
+        return true
     }
-    .Err("No clipboard tool available")
+    if main_copy_with_program("xclip", ["-selection", "clipboard"], text) {
+        return true
+    }
+    main_copy_with_program("xsel", ["--clipboard", "--input"], text)
 }
 
 priv fn main_send_msg(out: std.sync.Sink<Msg>, waker: terminal.Waker, move msg: Msg) needs { terminal.TermWakeSys } {
@@ -179,13 +164,14 @@ priv fn main_fetch_stories_parallel(
     feed: Feed,
     page: u64,
     rss_feeds: Vec<RssFeedSource>,
+    api_cfg: ApiRuntimeConfig,
 ) -> (u64, bool, Vec<Story>) needs { http.Client, std.tasks.Tasks } fails { ApiError } {
     if feed != .All {
-        return fetch_stories_with_fallback(feed, page, rss_feeds)?
+        return fetch_stories_with_fallback_cfg(feed, page, rss_feeds, api_cfg)?
     }
     let (lob_res, hn_res) = scope {
-        let lob_t = fork { try fetch_lobsters_stories(.Hottest, page) }
-        let hn_t = fork { try fetch_hn_stories(.HnTop, page) }
+        let lob_t = fork { try fetch_lobsters_stories_cfg(.Hottest, page, api_cfg) }
+        let hn_t = fork { try fetch_hn_stories_cfg(.HnTop, page, api_cfg) }
         let lr = std.tasks.Task.join_ok(move lob_t)
         let hr = std.tasks.Task.join_ok(move hn_t)
         (lr, hr)
@@ -195,8 +181,8 @@ priv fn main_fetch_stories_parallel(
             let merged = interleave_stories(lob, hn)
             if page > 1 && merged.is_empty() {
                 let (lp, hp) = scope {
-                    let lt = fork { try fetch_lobsters_stories(.Hottest, 1) }
-                    let ht = fork { try fetch_hn_stories(.HnTop, 1) }
+                    let lt = fork { try fetch_lobsters_stories_cfg(.Hottest, 1, api_cfg) }
+                    let ht = fork { try fetch_hn_stories_cfg(.HnTop, 1, api_cfg) }
                     (std.tasks.Task.join_ok(move lt), std.tasks.Task.join_ok(move ht))
                 }
                 match (lp, hp) {
@@ -224,10 +210,10 @@ priv fn main_execute_effect(
     in_tmux: bool,
     out: std.sync.Sink<Msg>,
     waker: terminal.Waker,
-) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, terminal.TermWakeSys } {
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys } {
     match move eff {
         .FetchStories { req_id, feed, page, append, rss_feeds } => {
-            let res = try main_fetch_stories_parallel(feed, page, rss_feeds)
+            let res = try main_fetch_stories_parallel(feed, page, rss_feeds, api_cfg)
             match res {
                 .Ok((resolved_page, fell_back, stories)) => {
                     if fell_back {
@@ -247,7 +233,7 @@ priv fn main_execute_effect(
             }
         }
         .PrefetchStories { feed, page, rss_feeds } => {
-            let res = try fetch_stories(feed, page, rss_feeds)
+            let res = try fetch_stories_cfg(feed, page, rss_feeds, api_cfg)
             if res is .Ok(stories) {
                 if !stories.is_empty() {
                     main_send_msg(out, waker, .StoriesPrefetched { feed, page, stories })
@@ -255,7 +241,7 @@ priv fn main_execute_effect(
             }
         }
         .BgRefreshStories { req_id, feed, page, rss_feeds } => {
-            let res = try main_fetch_stories_parallel(feed, page, rss_feeds)
+            let res = try main_fetch_stories_parallel(feed, page, rss_feeds, api_cfg)
             if res is .Ok((_, _, stories)) {
                 main_send_msg(out, waker, .StoriesBgRefreshed { req_id, feed, page, stories })
             }
@@ -287,7 +273,7 @@ priv fn main_execute_effect(
                     .Err(err) => main_send_msg(out, waker, .DetailFailed { req_id, story_key, preview, error: err.message() })
                 }
             } else {
-                let res = try fetch_story_detail(feed, short_id, max_comments)
+                let res = try fetch_story_detail_cfg(feed, short_id, max_comments, api_cfg)
                 if !preview {
                     let end_ns = std.sys.Clock.now()
                     let elapsed_ms = if end_ns >= t0 { (end_ns - t0) / 1_000_000 } else { 0 }
@@ -301,7 +287,7 @@ priv fn main_execute_effect(
         }
         .FetchArticle { req_id, story_key, url, fallback_title, self_text } => {
             let t0 = std.sys.Clock.now()
-            let res = try fetch_article_with_pdf_fallback(url, fallback_title, self_text)
+            let res = try fetch_article_with_pdf_fallback_cfg(url, fallback_title, self_text, api_cfg)
             let end_ns = std.sys.Clock.now()
             let elapsed_ms = if end_ns >= t0 { (end_ns - t0) / 1_000_000 } else { 0 }
             main_send_msg(out, waker, .RecordLoadTiming { ms: elapsed_ms })
@@ -311,14 +297,14 @@ priv fn main_execute_effect(
             }
         }
         .FetchArticleImage { req_id, story_key, url, alt } => {
-            let res = try fetch_article_image(url, alt)
+            let res = try fetch_article_image_cfg(url, alt, api_cfg)
             match res {
                 .Ok(image) => main_send_msg(out, waker, .ImageLoaded { req_id, story_key, image })
                 .Err(err) => main_send_msg(out, waker, .ImageFailed { req_id, story_key, url, error: err.message() })
             }
         }
         .SearchAlgolia { req_id, query } => {
-            let res = try search_hn_algolia(query)
+            let res = try search_hn_algolia_cfg(query, api_cfg)
             match res {
                 .Ok(stories) => main_send_msg(out, waker, .SearchLoaded { req_id, query, stories })
                 .Err(err) => main_send_msg(out, waker, .SearchFailed { req_id, query, error: err.message() })
@@ -331,9 +317,18 @@ priv fn main_execute_effect(
             }
         }
         .CopyClipboard { text, label } => {
-            match main_copy_clipboard(text, in_ssh, in_tmux) {
-                .Ok(_) => main_send_msg(out, waker, .ActionToast { text: "✓ Copied $label", is_error: false })
-                .Err(msg) => main_send_msg(out, waker, .ActionToast { text: msg, is_error: true })
+            if text.is_empty() {
+                main_send_msg(out, waker, .ActionToast { text: "Nothing to copy", is_error: true })
+            } else if !in_ssh && main_copy_native_clipboard(text) {
+                main_send_msg(out, waker, .ActionToast { text: "✓ Copied $label", is_error: false })
+            } else {
+                let mux = if in_tmux { terminal.Mux.Tmux } else { terminal.Mux.None }
+                let seq = terminal.clip_seq_for(text, mux)
+                if seq.is_empty() {
+                    main_send_msg(out, waker, .ActionToast { text: "No clipboard tool available", is_error: true })
+                } else {
+                    main_send_msg(out, waker, .ClipboardOsc52 { seq, label })
+                }
             }
         }
         .SaveState { snapshot } => {
@@ -345,7 +340,9 @@ priv fn main_execute_effect(
         }
         .SaveDiskStories { feed, page, stories } => {
             if cache_dir is .Some(dir) {
-                save_disk_stories(dir, feed, page, stories, 0) catch {
+                let wall_secs_i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+                let cached_at: u64 = if wall_secs_i64 > 0 { wall_secs_i64.to_u64() } else { 0 }
+                save_disk_stories(dir, feed, page, stories, cached_at) catch {
                     std.sys.IoError { .. } => return
                 }
                 prune_disk_cache(dir, MAX_DISK_CACHE_FILES, MAX_DISK_CACHE_TOTAL_BYTES)
@@ -400,8 +397,18 @@ priv fn main_on_msg(
     move msg: Msg,
     io_sink: std.sync.Sink<Effect>,
     bg_sink: std.sync.Sink<Effect>,
-) -> tui.Action {
-    let effects = app.apply_msg(move msg)
+) -> tui.Action needs { std.sys.Stdio } {
+    let resolved_msg = match move msg {
+        .ClipboardOsc52 { seq, label } => {
+            if (try std.sys.Stdio.write_out(seq)).is_ok() {
+                Msg.ActionToast { text: "✓ Copied $label", is_error: false }
+            } else {
+                Msg.ActionToast { text: "No clipboard tool available", is_error: true }
+            }
+        }
+        other => other
+    }
+    let effects = app.apply_msg(move resolved_msg)
     main_dispatch_effects(io_sink, bg_sink, move effects)
     if app.quit { .Quit } else { .Redraw }
 }
@@ -546,8 +553,6 @@ priv fn main_run_smoke(cfg: UserConfig, persisted: PersistedState) -> u8 needs {
 pub fn main() -> u8 {
     provide {
         http.Client.Host,
-        http.Client.Redirects(http.RedirectConfig {}),
-        http.Client.Decompress(16 * 1024 * 1024),
         std.os.Libc,
         std.os.ExitCleanup,
         terminal.HostSys,
@@ -577,174 +582,188 @@ pub fn main() -> u8 {
             cfg.high_contrast = true
         }
 
-        if opts.smoke {
-            return main_run_smoke(cfg, persisted) catch {
-                std.sys.IoError { .. } => 1
-            }
-        }
-
         let api_cfg = cfg.api_config()
-        let app = App.new(cfg, persisted)
-        if opts.feed is .Some(f) {
-            app.feed = f
+        let retry_cfg = http.RetryConfig.backoff(http.BackoffOptions {
+            attempts: api_cfg.retry_attempts
+            base_ms: api_cfg.retry_backoff_ms
+            max_delay_ms: 5_000
+            jitter: true
+            respect_retry_after: true
+        })
+
+        provide {
+            http.Client.Decompress(16 * 1024 * 1024),
+            http.Client.Retry(move retry_cfg),
+            http.Client.Redirects(http.RedirectConfig {}),
+        } {
+            if opts.smoke {
+                return main_run_smoke(cfg, persisted) catch {
+                    std.sys.IoError { .. } => 1
+                }
+            }
+
+            let app = App.new(cfg, persisted)
+            if opts.feed is .Some(f) {
+                app.feed = f
+            }
+
+            // Hydrate page 1 story cache and recent comments from disk cache.
+            let cache_dir = cache_dir_path()
+            if cache_dir is .Some(dir) {
+                let warm_feeds: [Feed; 4] = [.Hottest, .Newest, .HnTop, .HnNew]
+                for wf in warm_feeds {
+                    if load_disk_stories(dir, wf, 1) is .Some(saved) {
+                        app.seed_disk_stories(wf, 1, saved.stories, 120)
+                    }
+                }
+                for rk in persisted.recent_story_keys {
+                    if main_parse_recent_key(rk) is .Some((rf, rsid)) {
+                        if load_disk_detail(dir, rf, rsid) is .Some(detail) {
+                            app.seed_disk_detail(rk, detail)
+                        }
+                    }
+                }
+            }
+            app.enable_background_tasks()
+
+            let config = tui.RunConfig {
+                alt_screen: true
+                mouse: true
+                kitty: true
+                probes: true
+                title: "pincer-blood"
+            }
+            let rt = tui.Runtime.new<Msg>(120, 36, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+            let wake = terminal.WakeChannel.open()
+            defer terminal.WakeChannel.close(move wake)
+            let inbox = std.sync.Channel.new<Msg>(128)
+            defer std.sync.Channel.release(move inbox)
+            let io_jobs = std.sync.Channel.new<Effect>(32)
+            defer std.sync.Channel.release(move io_jobs)
+            let bg_jobs = std.sync.Channel.new<Effect>(48)
+            defer std.sync.Channel.release(move bg_jobs)
+
+            let io_sink = io_jobs.sink()
+            defer std.sync.Sink.release(move io_sink)
+            let bg_sink = bg_jobs.sink()
+            defer std.sync.Sink.release(move bg_sink)
+
+            let initial_effects = app.start_initial_load()
+            main_dispatch_effects(io_sink, bg_sink, move initial_effects)
+
+            let state_path = state_file_path()
+            let in_ssh = main_in_ssh()
+            let in_tmux = (std.sys.Env.var("TMUX") ?? "").len() > 0
+            let waker = wake.waker()
+            let tick_waker = wake.waker()
+
+            let status: i32 = scope {
+                let io1 = fork {
+                    let out = inbox.sink()
+                    defer std.sync.Sink.release(move out)
+                    loop {
+                        let next_eff = try io_jobs.recv()
+                        match move next_eff {
+                            .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
+                            .Err(_) => break
+                        }
+                    }
+                }
+                let io2 = fork {
+                    let out = inbox.sink()
+                    defer std.sync.Sink.release(move out)
+                    loop {
+                        let next_eff = try io_jobs.recv()
+                        match move next_eff {
+                            .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
+                            .Err(_) => break
+                        }
+                    }
+                }
+                let io3 = fork {
+                    let out = inbox.sink()
+                    defer std.sync.Sink.release(move out)
+                    loop {
+                        let next_eff = try io_jobs.recv()
+                        match move next_eff {
+                            .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
+                            .Err(_) => break
+                        }
+                    }
+                }
+                let io4 = fork {
+                    let out = inbox.sink()
+                    defer std.sync.Sink.release(move out)
+                    loop {
+                        let next_eff = try io_jobs.recv()
+                        match move next_eff {
+                            .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
+                            .Err(_) => break
+                        }
+                    }
+                }
+                let bg1 = fork {
+                    let out = inbox.sink()
+                    defer std.sync.Sink.release(move out)
+                    loop {
+                        let next_eff = try bg_jobs.recv()
+                        match move next_eff {
+                            .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
+                            .Err(_) => break
+                        }
+                    }
+                }
+                let bg2 = fork {
+                    let out = inbox.sink()
+                    defer std.sync.Sink.release(move out)
+                    loop {
+                        let next_eff = try bg_jobs.recv()
+                        match move next_eff {
+                            .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
+                            .Err(_) => break
+                        }
+                    }
+                }
+
+                let tick_task = fork {
+                    let tick_out = inbox.sink()
+                    defer std.sync.Sink.release(move tick_out)
+                    loop {
+                        let slept = try std.tasks.sleep(std.time.millis(120))
+                        if slept is .Err(_) { break }
+                        if tick_out.try_send(.Tick) is .Err(.Closed { .. }) { break }
+                        let _ = tick_waker.wake()
+                    }
+                }
+
+                let exit_code = tui.run(
+                    mut rt,
+                    mut app,
+                    config,
+                    wake,
+                    inbox,
+                    { mut s, mut v => main_draw(mut s, mut v) },
+                    { mut s, move msg => main_on_msg(mut s, move msg, io_sink, bg_sink) },
+                    { mut s, ev, rx => main_on_event(mut s, ev, rx, io_sink, bg_sink) },
+                )
+
+                std.sync.Channel.close(io_jobs)
+                std.sync.Channel.close(bg_jobs)
+                std.sync.Channel.close(inbox)
+                std.tasks.Task.cancel(move tick_task)
+                let _ = std.tasks.Task.join(move io1)
+                let _ = std.tasks.Task.join(move io2)
+                let _ = std.tasks.Task.join(move io3)
+                let _ = std.tasks.Task.join(move io4)
+                let _ = std.tasks.Task.join(move bg1)
+                let _ = std.tasks.Task.join(move bg2)
+                exit_code
+            }
+
+            if (try save_state(app.to_persisted_state())) is .Err(_) {
+                std.sys.Stdio.eprintln("pincer-blood: warning: failed to save state")
+            }
+            if status == 0 { 0 } else { 1 }
         }
-
-        // Hydrate page 1 story cache and recent comments from disk cache.
-        let cache_dir = cache_dir_path()
-        if cache_dir is .Some(dir) {
-            let warm_feeds: [Feed; 4] = [.Hottest, .Newest, .HnTop, .HnNew]
-            for wf in warm_feeds {
-                if load_disk_stories(dir, wf, 1) is .Some(saved) {
-                    app.seed_disk_stories(wf, 1, saved.stories, 120)
-                }
-            }
-            for rk in persisted.recent_story_keys {
-                if main_parse_recent_key(rk) is .Some((rf, rsid)) {
-                    if load_disk_detail(dir, rf, rsid) is .Some(detail) {
-                        app.seed_disk_detail(rk, detail)
-                    }
-                }
-            }
-        }
-        app.enable_background_tasks()
-
-        let config = tui.RunConfig {
-            alt_screen: true
-            mouse: true
-            kitty: true
-            probes: true
-            title: "pincer-blood"
-        }
-        let rt = tui.Runtime.new<Msg>(120, 36, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
-        let wake = terminal.WakeChannel.open()
-        defer terminal.WakeChannel.close(move wake)
-        let inbox = std.sync.Channel.new<Msg>(128)
-        defer std.sync.Channel.release(move inbox)
-        let io_jobs = std.sync.Channel.new<Effect>(32)
-        defer std.sync.Channel.release(move io_jobs)
-        let bg_jobs = std.sync.Channel.new<Effect>(48)
-        defer std.sync.Channel.release(move bg_jobs)
-
-        let io_sink = io_jobs.sink()
-        defer std.sync.Sink.release(move io_sink)
-        let bg_sink = bg_jobs.sink()
-        defer std.sync.Sink.release(move bg_sink)
-
-        let initial_effects = app.start_initial_load()
-        main_dispatch_effects(io_sink, bg_sink, move initial_effects)
-
-        let state_path = state_file_path()
-        let in_ssh = main_in_ssh()
-        let in_tmux = (std.sys.Env.var("TMUX") ?? "").len() > 0
-        let waker = wake.waker()
-        let tick_waker = wake.waker()
-
-        let status: i32 = scope {
-            let io1 = fork {
-                let out = inbox.sink()
-                defer std.sync.Sink.release(move out)
-                loop {
-                    let next_eff = try io_jobs.recv()
-                    match move next_eff {
-                        .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
-                        .Err(_) => break
-                    }
-                }
-            }
-            let io2 = fork {
-                let out = inbox.sink()
-                defer std.sync.Sink.release(move out)
-                loop {
-                    let next_eff = try io_jobs.recv()
-                    match move next_eff {
-                        .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
-                        .Err(_) => break
-                    }
-                }
-            }
-            let io3 = fork {
-                let out = inbox.sink()
-                defer std.sync.Sink.release(move out)
-                loop {
-                    let next_eff = try io_jobs.recv()
-                    match move next_eff {
-                        .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
-                        .Err(_) => break
-                    }
-                }
-            }
-            let io4 = fork {
-                let out = inbox.sink()
-                defer std.sync.Sink.release(move out)
-                loop {
-                    let next_eff = try io_jobs.recv()
-                    match move next_eff {
-                        .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
-                        .Err(_) => break
-                    }
-                }
-            }
-            let bg1 = fork {
-                let out = inbox.sink()
-                defer std.sync.Sink.release(move out)
-                loop {
-                    let next_eff = try bg_jobs.recv()
-                    match move next_eff {
-                        .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
-                        .Err(_) => break
-                    }
-                }
-            }
-            let bg2 = fork {
-                let out = inbox.sink()
-                defer std.sync.Sink.release(move out)
-                loop {
-                    let next_eff = try bg_jobs.recv()
-                    match move next_eff {
-                        .Ok(eff) => main_execute_effect(move eff, state_path, cache_dir, api_cfg, in_ssh, in_tmux, out, waker)
-                        .Err(_) => break
-                    }
-                }
-            }
-
-            let tick_task = fork {
-                let tick_out = inbox.sink()
-                defer std.sync.Sink.release(move tick_out)
-                loop {
-                    let slept = try std.tasks.sleep(std.time.millis(120))
-                    if slept is .Err(_) { break }
-                    if tick_out.try_send(.Tick) is .Err(.Closed { .. }) { break }
-                    let _ = tick_waker.wake()
-                }
-            }
-
-            let exit_code = tui.run(
-                mut rt,
-                mut app,
-                config,
-                wake,
-                inbox,
-                { mut s, mut v => main_draw(mut s, mut v) },
-                { mut s, move msg => main_on_msg(mut s, move msg, io_sink, bg_sink) },
-                { mut s, ev, rx => main_on_event(mut s, ev, rx, io_sink, bg_sink) },
-            )
-
-            std.sync.Channel.close(io_jobs)
-            std.sync.Channel.close(bg_jobs)
-            std.sync.Channel.close(inbox)
-            std.tasks.Task.cancel(move tick_task)
-            let _ = std.tasks.Task.join(move io1)
-            let _ = std.tasks.Task.join(move io2)
-            let _ = std.tasks.Task.join(move io3)
-            let _ = std.tasks.Task.join(move io4)
-            let _ = std.tasks.Task.join(move bg1)
-            let _ = std.tasks.Task.join(move bg2)
-            exit_code
-        }
-
-        if (try save_state(app.to_persisted_state())) is .Err(_) {
-            std.sys.Stdio.eprintln("pincer-blood: warning: failed to save state")
-        }
-        if status == 0 { 0 } else { 1 }
     }
 }

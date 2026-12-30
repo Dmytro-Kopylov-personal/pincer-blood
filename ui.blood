@@ -525,7 +525,7 @@ priv fn ui_draw_cozy_card(
 
                 let tag_limit = std.num.min<u64>(4, story.tags.len())
                 for ti in 0..tag_limit {
-                    let tg = story.tags[ti]
+                    let tg = ui_single_line(story.tags[ti])
                     v.span("#$tg ", tui.Style { foreground: tag_color_for(p, tg) })
                 }
 
@@ -540,7 +540,7 @@ priv fn ui_draw_cozy_card(
                 }
 
                 if !story.submitter_user.is_empty() {
-                    v.span("@${story.submitter_user}", tui.Style { foreground: p.muted })
+                    v.span("@${ui_single_line(story.submitter_user)}", tui.Style { foreground: p.muted })
                 }
             }
 
@@ -601,7 +601,7 @@ priv fn ui_draw_preview_pane(
         v.span("▲ ${story.score}", tui.Style { foreground: score_col, bold: story.score >= 100 })
         v.span(" · 💬 ${story.comment_count}", tui.Style { foreground: p.muted })
         if !story.submitter_user.is_empty() {
-            v.span(" · @${story.submitter_user}", tui.Style { foreground: p.muted })
+            v.span(" · @${ui_single_line(story.submitter_user)}", tui.Style { foreground: p.muted })
         }
         if !dom.is_empty() {
             v.span(" · $dom", tui.Style { foreground: p.link, italic: true })
@@ -618,7 +618,7 @@ priv fn ui_draw_preview_pane(
         }) { mut v =>
             let n = std.num.min<u64>(6, story.tags.len())
             for i in 0..n {
-                let tg = story.tags[i]
+                let tg = ui_single_line(story.tags[i])
                 v.span("#$tg ", tui.Style { foreground: tag_color_for(p, tg) })
             }
         }
@@ -1070,7 +1070,7 @@ priv fn ui_draw_article_view(app: App, p: Palette, vw: u16, content_h: u64, mut 
                     bold: true
                 })
                 if app.active_story is .Some(st) {
-                    v.text(st.target_url(), tui.TextOptions {
+                    v.text(ui_single_line(st.target_url()), tui.TextOptions {
                         foreground: p.muted
                         background: p.bg
                         italic: true

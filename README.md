@@ -38,12 +38,12 @@ Rewriting `pincer-cli` in Blood demonstrates several architectural improvements 
 
 - **Explicit typed effects (`needs { ... }`):**
   - `App` (`app.blood`) has **zero** `needs` — 100% pure state machine emitting typed `Effect` commands.
-  - All network providers (`api.blood`) only declare `needs { http.Client }` — zero global `Mutex<Option<Client>>` singletons, and 100% network-free unit tests via `http.Client.Stub`.
+  - All pure network providers in `api.blood` only declare `needs { http.Client }` (with only the optional `pdftotext` helper adding `std.sys.Process`) — zero global `Mutex<Option<Client>>` singletons, and 100% network-free unit tests via `http.Client.Stub`.
   - Config, state, and disk-cache persistence (`persistence.blood`) declares `needs { std.sys.Fs, std.sys.Env }` — tested purely in memory via `std.sys.MemFs` + `std.sys.Env.Test`.
   - UI rendering (`ui.blood`) is purely declarative over `tui.View<Msg>` — tested headlessly via `tui.TestApp` without a TTY.
 - **Built-in SSRF & terminal safety:**
-  - `http.Client.Live` refuses cleartext `http://` and RFC 6890 private IPs by default, and `http.Client.Redirects` blocks HTTPS downgrades.
-  - `terminal.push_sanitized` neutralizes ANSI/CSI/OSC/control hazards on untrusted feed, comment, and article text.
+  - `http.Client.Host` fails closed by default: cleartext `http://` and RFC 6890 private IPs are refused (`http://`-only RSS feeds or articles fail closed by design; `https://` is required), `http.Client.Decompress` runs with a 16 MiB cap before `http.Client.Redirects` (which blocks HTTPS downgrades), and `http.Client.Retry` handles exponential backoff with jitter and `Retry-After` honoring `network.*` settings.
+  - `terminal.push_sanitized` neutralizes ANSI/CSI/OSC/control hazards on untrusted feed, comment, article, and local state/cache text.
 - **First-party batteries included:**
   - `tui` + `terminal` (declarative retained-frame TUI, mouse hit-testing, `WakeChannel`, `TestApp`)
   - `http` (`Client.Host`, `Client.execute_all` parallel keep-alive fetching, `Client.Redirects`, `Client.Decompress`, `Client.Stub`)
@@ -121,7 +121,7 @@ Both `vim` (default) and `plain` keymap presets are supported (`--keymap <vim|pl
 | `j` / `k` (or `↑` / `↓`) | Move selection |
 | `1`–`8` / `Tab` | Switch feed tabs (`1:All`, `2:Hot`, `3:New`, `4:HN`, `5:HN New`, `6:Ask`, `7:Show`, `8:RSS`) |
 | `Enter` / `a` | Open comments / Article reader (RSS opens article directly) |
-| `o` / `b` | Open story URL / discussion thread in browser |
+| `o` / `b` / `y` | Open story URL / discussion thread in browser / copy story URL |
 | `s` / `B` | Toggle bookmark / Saved stories view |
 | `v` / `w` / `u` | Toggle Cozy cards / Split-pane preview / Hide read |
 | `{` / `}` | Scroll split-pane preview up / down (3 lines) |
@@ -138,6 +138,7 @@ Both `vim` (default) and `plain` keymap presets are supported (`--keymap <vim|pl
 | `P` / `H` | Jump to parent / next high-score comment |
 | `/` / `n` | Search comments / next match |
 | `L` / `c` / `y` | Open link picker / open permalink / copy permalink |
+| `[` / `]` | Page comments up / down |
 | `a` / `r` / `Esc` | Open article reader / reload thread / back to list |
 
 ### Article & PDF Reader
@@ -249,4 +250,8 @@ Invalid values are clamped to safe bounds and surfaced as startup warnings witho
 
 ## Caveats
 
-Blood is pre-alpha (`v0.0.26`), and its `pkg/tls` implementation is explicitly unaudited — intended for personal / experimental use rather than hardened production workloads.
+Blood is pre-alpha (`v0.0.26`), and its `pkg/tls` implementation is explicitly unaudited — intended for personal / experimental use rather than hardened production workloads. When `pdftotext` (Poppler) is available on `PATH`, it is used as an optional external PDF text extractor over stdin/stdout (10s timeout) with pure-Blood `pkg/pdf` fallback. See [SECURITY.md](SECURITY.md) for the full threat model and reporting guidance.
+
+## License
+
+Licensed under the [MIT License](LICENSE).

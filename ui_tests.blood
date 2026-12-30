@@ -691,3 +691,35 @@ test "ui parity: source chip profiling code blocks article error and floating to
     assert ta.contains("╌")
     assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
 }
+
+test "ui sanitizes tags author and loading article url" {
+    let state = ui_test_make_app()
+    state.density = .Cozy
+    state.stories = [
+        Story {
+            short_id: "x1"
+            title: "Safe Story"
+            url: "https://example.org/\x1b[31mpath"
+            score: 10
+            comment_count: 1
+            tags: ["sec\x1b[32m"]
+            submitter_user: "eve\x1b[2J"
+            comments_url: "https://lobste.rs/s/x1"
+            feed: .Hottest
+        },
+    ]
+    let ta = tui.TestApp.new<Msg>(120, 28)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert ta.contains("#sec")
+    assert ta.contains("@eve")
+    assert !ta.contains("\x1b")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    state.view = .Article
+    state.loading_article = true
+    state.active_story = .Some(state.stories[0].clone())
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert ta.contains("Loading readable article...")
+    assert !ta.contains("\x1b")
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+}

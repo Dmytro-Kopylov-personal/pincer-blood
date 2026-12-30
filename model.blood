@@ -586,6 +586,7 @@ pub enum Msg {
     SearchLoaded { req_id: u64, query: str, stories: Vec<Story> }
     SearchFailed { req_id: u64, query: str, error: str }
     RecordLoadTiming { ms: u64 }
+    ClipboardOsc52 { seq: str, label: str }
     ActionToast { text: str, is_error: bool }
     Tick
 }
