@@ -7,23 +7,25 @@ pub fn draw_app(app: App, mut v: tui.View<Msg>) {
     let vw = v.width()
     let vh = v.height()
 
+    let visible: Vec<Story> = if app.view == .List { app.visible_stories() } else { [] }
+
     v.with_theme(th) { mut v =>
         v.col(tui.Box { width: .Fill, height: .Fill, background: p.bg, clip: true }) { mut v =>
             ui_draw_header(app, p, vw, mut v)
-            ui_draw_tab_bar(app, p, vw, mut v)
+            ui_draw_tab_bar(app, visible, p, vw, mut v)
 
             let chrome_rows: u16 = 4
             let content_h: u64 = if vh > chrome_rows { (vh - chrome_rows).to_u64() } else { 1 }
 
             v.col(tui.Box { width: .Fill, height: .Fill, background: p.bg, clip: true }) { mut v =>
                 match app.view {
-                    .List => ui_draw_list_view(app, p, vw, content_h, mut v)
+                    .List => ui_draw_list_view(app, visible, p, vw, content_h, mut v)
                     .Comments => ui_draw_comments_view(app, p, vw, content_h, mut v)
                     .Article => ui_draw_article_view(app, p, vw, content_h, mut v)
                 }
             }
 
-            ui_draw_status_bar(app, p, vw, vh, mut v)
+            ui_draw_status_bar(app, visible, p, vw, vh, mut v)
         }
 
         match app.overlay {
@@ -173,7 +175,7 @@ priv fn ui_draw_header(app: App, p: Palette, vw: u16, mut v: tui.View<Msg>) {
     }
 }
 
-priv fn ui_draw_tab_bar(app: App, p: Palette, vw: u16, mut v: tui.View<Msg>) {
+priv fn ui_draw_tab_bar(app: App, visible: Vec<Story>, p: Palette, vw: u16, mut v: tui.View<Msg>) {
     v.row_keyed("tab_bar", tui.Box {
         width: .Fill
         height: .fixed(1)
@@ -226,8 +228,7 @@ priv fn ui_draw_tab_bar(app: App, p: Palette, vw: u16, mut v: tui.View<Msg>) {
             v.spacer(.Fill, .fixed(1))
             let view_lbl = match app.view {
                 .List => {
-                    let vis = app.visible_stories()
-                    if vis.is_empty() { "LIST" } else { "${app.selected + 1}/${vis.len()}" }
+                    if visible.is_empty() { "LIST" } else { "${app.selected + 1}/${visible.len()}" }
                 }
                 .Comments => "COMMENTS"
                 .Article => "ARTICLE"
@@ -242,8 +243,7 @@ priv fn ui_draw_tab_bar(app: App, p: Palette, vw: u16, mut v: tui.View<Msg>) {
 
 // --- List View & Split-Pane Preview ---
 
-priv fn ui_draw_list_view(app: App, p: Palette, vw: u16, content_h: u64, mut v: tui.View<Msg>) {
-    let visible = app.visible_stories()
+priv fn ui_draw_list_view(app: App, visible: Vec<Story>, p: Palette, vw: u16, content_h: u64, mut v: tui.View<Msg>) {
     let is_split = app.split_pane && vw >= 100
 
     if is_split {
@@ -274,7 +274,7 @@ priv fn ui_draw_story_list(app: App, visible: Vec<Story>, p: Palette, content_h:
     if (app.loading_stories || app.loading_search) && visible.is_empty() {
         let glyph = tui.kit.spinner_glyph(app.spinner_frame)
         let msg = if app.loading_search {
-            "Searching \"${app.search_query}\"..."
+            "Searching \"${ui_single_line(app.search_query)}\"..."
         } else {
             "Loading ${app.feed.label()}..."
         }
@@ -686,7 +686,7 @@ priv fn ui_draw_preview_pane(
         let max_c = std.num.min<u64>(12, app.preview_comments.len())
         for ci in 0..max_c {
             let c = app.preview_comments[ci]
-            let author = if c.is_deleted { "[deleted]" } else if c.commenting_user.is_empty() { "anon" } else { c.commenting_user }
+            let author = if c.is_deleted { "[deleted]" } else if c.commenting_user.is_empty() { "anon" } else { ui_single_line(c.commenting_user) }
             let op_mark = if !story.submitter_user.is_empty() && c.commenting_user == story.submitter_user { " [OP]" } else { "" }
             body_lines.push("@$author$op_mark · ▲ ${c.score}")
             body_kinds.push(2)
@@ -749,7 +749,7 @@ priv fn ui_draw_preview_pane(
 
 priv fn ui_draw_comments_view(app: App, p: Palette, vw: u16, content_h: u64, mut v: tui.View<Msg>) {
     let story_title = if app.active_story is .Some(st) { ui_single_line(st.title) } else { "Comments" }
-    let story_submitter = if app.active_story is .Some(st) { st.submitter_user.clone() } else { "" }
+    let story_submitter = if app.active_story is .Some(st) { ui_single_line(st.submitter_user) } else { "" }
     let story_domain = if app.active_story is .Some(st) { st.domain() } else { "" }
     let story_score: i64 = if app.active_story is .Some(st) { st.score } else { 0 }
     let story_badge = if app.active_story is .Some(st) { st.feed.source_badge() } else { "[C]" }
@@ -846,7 +846,7 @@ priv fn ui_draw_comments_view(app: App, p: Palette, vw: u16, content_h: u64, mut
 
     let inner_w: u64 = if vw > 2 { (vw - 2).to_u64() } else { 20 }
 
-    // Ensure selected comment is inside the visible scroll window
+    // Ensure selected comment is inside the visible scroll window in O(viewport) time.
     let start = app.comment_scroll
     if start > app.comment_selected {
         start = app.comment_selected
@@ -854,11 +854,20 @@ priv fn ui_draw_comments_view(app: App, p: Palette, vw: u16, content_h: u64, mut
     if start >= vis.len() {
         start = 0
     }
-    // If selected comment would be pushed past body_h, advance start so it stays visible
-    while start < app.comment_selected {
-        let est = ui_estimate_comments_rows(app, vis, start, app.comment_selected, inner_w)
-        if est <= body_h { break }
-        start += 1
+    if start < app.comment_selected {
+        let used = ui_comment_row_height(app, vis[app.comment_selected], inner_w)
+        let best_start = app.comment_selected
+        let p_idx = app.comment_selected
+        while p_idx > start {
+            p_idx -= 1
+            let h = ui_comment_row_height(app, vis[p_idx], inner_w)
+            if used + h > body_h {
+                break
+            }
+            used += h
+            best_start = p_idx
+        }
+        start = best_start
     }
 
     v.col(tui.Box { width: .Fill, height: .Fill, padding: .x(1), background: p.bg, clip: true }) { mut v =>
@@ -902,7 +911,7 @@ priv fn ui_draw_comments_view(app: App, p: Palette, vw: u16, content_h: u64, mut
                 } else if c.commenting_user.is_empty() {
                     "anon"
                 } else {
-                    c.commenting_user
+                    ui_single_line(c.commenting_user)
                 }
                 v.span(author, tui.Style {
                     foreground: if is_sel && !c.is_deleted { p.selected_user_fg } else if c.is_deleted { p.muted } else { p.accent }
@@ -1013,32 +1022,27 @@ priv fn ui_draw_comments_view(app: App, p: Palette, vw: u16, content_h: u64, mut
     }
 }
 
-priv fn ui_estimate_comments_rows(app: App, vis: Vec<u64>, from: u64, to_incl: u64, inner_w: u64) -> u64 {
-    let total: u64 = 0
-    for pos in from..=to_incl {
-        let raw_idx = vis[pos]
-        let c = app.comments[raw_idx]
-        total += 1 // header
-        let is_folded = !c.short_id.is_empty() && app.folded_comments.contains(c.short_id)
-        if !is_folded {
-            let capped_depth = if c.depth > 8 { 8 } else { c.depth }
-            let prefix_cols = 2 + (capped_depth + 1) * 2
-            let body_w = if inner_w > prefix_cols + 8 { inner_w - prefix_cols } else { 12 }
-            let raw_lines = c.comment_plain.lines()
-            for rl in raw_lines {
-                let t = rl.trim()
-                if t.is_empty() {
-                    total += 1
-                } else {
-                    let wrapped: Vec<str> = []
-                    ui_wrap_paragraph(t, body_w, mut wrapped)
-                    total += wrapped.len()
-                }
+priv fn ui_comment_row_height(app: App, raw_idx: u64, inner_w: u64) -> u64 {
+    let c = app.comments[raw_idx]
+    let total: u64 = 1 // header
+    let is_folded = !c.short_id.is_empty() && app.folded_comments.contains(c.short_id)
+    if !is_folded {
+        let capped_depth = if c.depth > 8 { 8 } else { c.depth }
+        let prefix_cols = 2 + (capped_depth + 1) * 2
+        let body_w = if inner_w > prefix_cols + 8 { inner_w - prefix_cols } else { 12 }
+        let raw_lines = c.comment_plain.lines()
+        for rl in raw_lines {
+            let t = rl.trim()
+            if t.is_empty() {
+                total += 1
+            } else {
+                let wrapped: Vec<str> = []
+                ui_wrap_paragraph(t, body_w, mut wrapped)
+                total += wrapped.len()
             }
         }
-        total += 1 // spacer
     }
-    total
+    total + 1 // spacer / divider
 }
 
 // --- Article View ---
@@ -1112,8 +1116,14 @@ priv fn ui_draw_article_view(app: App, p: Palette, vw: u16, content_h: u64, mut 
                 return
             }
 
-            let raw_lines = art.text.lines()
-            let total_lines = raw_lines.len()
+            let use_cached = !app.article_lines.is_empty()
+                && app.article_fence_before.len() == app.article_lines.len()
+            let raw_lines: Vec<str> = if use_cached {
+                []
+            } else {
+                art.text.lines()
+            }
+            let total_lines = if use_cached { app.article_lines.len() } else { raw_lines.len() }
             let pct: u64 = if total_lines <= 1 {
                 100
             } else {
@@ -1192,17 +1202,26 @@ priv fn ui_draw_article_view(app: App, p: Palette, vw: u16, content_h: u64, mut 
                 0
             }
 
-            let in_code_fence = false
-            for pre_i in 0..start {
-                if raw_lines[pre_i].trim().starts_with("```") {
-                    in_code_fence = !in_code_fence
+            let in_code_fence = if use_cached {
+                if start < app.article_fence_before.len() { app.article_fence_before[start] } else { false }
+            } else {
+                let open = false
+                for pre_i in 0..start {
+                    if raw_lines[pre_i].trim().starts_with("```") {
+                        open = !open
+                    }
                 }
+                open
             }
 
             let rows_used: u64 = 0
             for idx in start..total_lines {
                 if rows_used >= body_h { break }
-                let raw = ui_sanitize(raw_lines[idx])
+                let raw = if use_cached {
+                    ui_sanitize(app.article_lines[idx])
+                } else {
+                    ui_sanitize(raw_lines[idx])
+                }
                 let trimmed = raw.trim()
 
                 if trimmed.starts_with("```") {
@@ -1411,7 +1430,7 @@ priv fn ui_draw_prompt_bar(app: App, p: Palette, mut v: tui.View<Msg>) {
 
 // --- 2-Line Bottom Status Bar & Floating Toast ---
 
-priv fn ui_draw_status_bar(app: App, p: Palette, vw: u16, vh: u16, mut v: tui.View<Msg>) {
+priv fn ui_draw_status_bar(app: App, visible: Vec<Story>, p: Palette, vw: u16, vh: u16, mut v: tui.View<Msg>) {
     let any_loading = app.status_kind == .Loading
         || app.loading_stories
         || app.loading_detail
@@ -1476,14 +1495,13 @@ priv fn ui_draw_status_bar(app: App, p: Palette, vw: u16, vh: u16, mut v: tui.Vi
                 background: p.surface
                 bold: true
             })
-            if app.view == .List {
-                if app.selected_story() is .Some(st) {
-                    v.text("score:${ui_pad_left_i64(st.score, 4)}", tui.TextOptions {
-                        foreground: score_heat_color(p, st.score)
-                        background: p.surface
-                        bold: st.score >= 100
-                    })
-                }
+            if app.view == .List && app.selected < visible.len() {
+                let st = visible[app.selected]
+                v.text("score:${ui_pad_left_i64(st.score, 4)}", tui.TextOptions {
+                    foreground: score_heat_color(p, st.score)
+                    background: p.surface
+                    bold: st.score >= 100
+                })
             }
             v.text(status_text, tui.TextOptions {
                 width: .Fill
@@ -2155,6 +2173,7 @@ priv fn ui_draw_halfblock_image(
     }
     let target_px_h = if sh < target_rows * 2 { sh } else { target_rows * 2 }
     let (bg_r, bg_g, bg_b) = ui_unpack_bg_rgb(canvas_bg)
+    let px: [u8] = img.pixels.view_of()
 
     for row in 0..target_rows {
         let top_y = row * 2
@@ -2168,10 +2187,10 @@ priv fn ui_draw_halfblock_image(
             let run_bg = canvas_bg
             let run_len: u64 = 0
             for col in 0..target_cols {
-                let (tr, tg, tb) = ui_sample_box_rgb(img, col, top_y, target_cols, target_px_h, bg_r, bg_g, bg_b)
+                let (tr, tg, tb) = ui_sample_box_rgb(px, sw, sh, col, top_y, target_cols, target_px_h, bg_r, bg_g, bg_b)
                 let fg = ui_pixel_to_packed(tr, tg, tb, theme, high_contrast)
                 let bg = if bot_y < target_px_h {
-                    let (br, bgc, bb) = ui_sample_box_rgb(img, col, bot_y, target_cols, target_px_h, bg_r, bg_g, bg_b)
+                    let (br, bgc, bb) = ui_sample_box_rgb(px, sw, sh, col, bot_y, target_cols, target_px_h, bg_r, bg_g, bg_b)
                     ui_pixel_to_packed(br, bgc, bb, theme, high_contrast)
                 } else {
                     canvas_bg
@@ -2210,7 +2229,9 @@ priv fn ui_unpack_bg_rgb(bg: ui.tokens.PackedColor) -> (u8, u8, u8) {
 }
 
 priv fn ui_sample_box_rgb(
-    img: DecodedImage,
+    px: [u8],
+    sw: u64,
+    sh: u64,
     dx: u64,
     dy: u64,
     dst_w: u64,
@@ -2219,8 +2240,6 @@ priv fn ui_sample_box_rgb(
     bg_g: u8,
     bg_b: u8,
 ) -> (u8, u8, u8) {
-    let sw = img.width.to_u64()
-    let sh = img.height.to_u64()
     let sx0 = (dx * sw) / dst_w
     let sx1_raw = ((dx + 1) * sw) / dst_w
     let sx1 = std.num.min<u64>(sw, if sx1_raw > sx0 { sx1_raw } else { sx0 + 1 })
@@ -2237,7 +2256,7 @@ priv fn ui_sample_box_rgb(
     let sum_g: u64 = 0
     let sum_b: u64 = 0
     let count: u64 = 0
-    let px_len = img.pixels.len()
+    let px_len = px.len
 
     let sy = sy0
     while sy < sy1 {
@@ -2245,10 +2264,10 @@ priv fn ui_sample_box_rgb(
         while sx < sx1 {
             let off = (sy * sw + sx) * 4
             if off + 3 < px_len {
-                let pr = img.pixels[off].to_u64()
-                let pg = img.pixels[off + 1].to_u64()
-                let pb = img.pixels[off + 2].to_u64()
-                let pa = img.pixels[off + 3].to_u64()
+                let pr = px[off].to_u64()
+                let pg = px[off + 1].to_u64()
+                let pb = px[off + 2].to_u64()
+                let pa = px[off + 3].to_u64()
                 if pa == 255 {
                     sum_r += pr
                     sum_g += pg

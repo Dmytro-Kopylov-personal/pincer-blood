@@ -110,14 +110,59 @@ priv fn api_detect_http_error(url: str, resp: http.ClientResponse) -> ApiError {
     }
 }
 
+priv fn api_redact_urls_in_text(text: str) -> str {
+    let tb: [u8] = text
+    let n = tb.len
+    if !text.contains("http://") && !text.contains("https://") {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0
+    while pos < n {
+        let a = std.text.find_sub_in(text, pos, n, "https://")
+        let b = std.text.find_sub_in(text, pos, n, "http://")
+        let next_pos = match (a, b) {
+            (.Some(pa), .Some(pb)) => std.num.min<u64>(pa, pb)
+            (.Some(pa), .None) => pa
+            (.None, .Some(pb)) => pb
+            (.None, .None) => n
+        }
+        if next_pos >= n {
+            out.push_bytes(tb[pos..n])
+            break
+        }
+        if next_pos > pos {
+            out.push_bytes(tb[pos..next_pos])
+        }
+        let end = next_pos
+        while end < n {
+            let c = tb[end]
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r'
+                || c == ')' || c == ']' || c == '>' || c == '"' || c == '\'' || c == ','
+            {
+                break
+            }
+            end += 1
+        }
+        let cut = next_pos
+        while cut < end && tb[cut] != '?' && tb[cut] != '#' {
+            cut += 1
+        }
+        out.push_bytes(tb[next_pos..cut])
+        pos = if end > next_pos { end } else { next_pos + 1 }
+    }
+    out.into_str_lossy()
+}
+
 priv fn api_map_client_error(err: http.ClientError) -> ApiError {
+    let detail = api_redact_urls_in_text(err.describe())
     match err {
         .Response { status, .. } => ApiError.Http {
             status,
-            detail: err.describe(),
+            detail,
         }
         .Request { .. } => ApiError.Network {
-            detail: err.describe(),
+            detail,
         }
     }
 }
@@ -131,9 +176,10 @@ priv fn api_ascii_lower_byte(b: u8) -> u8 {
 }
 
 priv fn api_ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        out.push_byte(api_ascii_lower_byte(s.byte(i)))
+    let sb: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(sb.len)
+    for i in 0..sb.len {
+        out.push_byte(api_ascii_lower_byte(sb[i]))
     }
     out.into_str_lossy()
 }
@@ -1569,6 +1615,9 @@ priv fn api_is_pdf_response(url: str, content_type: str, body_bytes: [u8]) -> bo
 }
 
 priv fn api_neutralize_img_markers(html: str) -> str {
+    if !html.contains(ARTICLE_IMAGE_MARKER_PREFIX) {
+        return html.clone()
+    }
     html.replace(ARTICLE_IMAGE_MARKER_PREFIX, "[ [PINCER_IMG:")
 }
 
@@ -1770,52 +1819,53 @@ priv fn api_resolve_article_image(attrs: ApiImgTagAttrs, base_url: str) -> Optio
 
 priv fn api_extract_html_body(html: str, base_url: str) -> (str, Vec<ArticleImage>) {
     let safe_html = api_neutralize_img_markers(html)
-    let out = std.bytes.Bytes.with_capacity(safe_html.len() + 64)
+    let hb: [u8] = safe_html
+    let n = hb.len
+    let out = std.bytes.Bytes.with_capacity(n + 64)
     let images: Vec<ArticleImage> = []
     let seen_urls: Set<str> = Set.new()
 
-    let n = safe_html.len()
     let i: u64 = 0
     let skip_tag: str = ""
     let skip_depth: u64 = 0
 
     while i < n {
         if skip_depth > 0 && api_is_html_raw_skip_tag(skip_tag) {
-            if safe_html.byte(i) == '<'
+            if hb[i] == '<'
                 && i + 2 < n
-                && safe_html.byte(i + 1) == '/'
+                && hb[i + 1] == '/'
                 && api_str_starts_with_ci(safe_html, i + 2, skip_tag)
             {
                 let after = i + 2 + skip_tag.len()
-                if after < n && (safe_html.byte(after) == '>' || api_is_ascii_ws(safe_html.byte(after))) {
+                if after < n && (hb[after] == '>' || api_is_ascii_ws(hb[after])) {
                     let close_end = api_find_html_tag_close(safe_html, after) ?? n
                     let next_i = if close_end < n { close_end + 1 } else { n }
-                    out.push_str_range(safe_html, i, next_i - i)
+                    out.push_bytes(hb[i..next_i])
                     skip_depth = 0
                     skip_tag = ""
                     i = next_i
                     continue
                 }
             }
-            out.push_byte(safe_html.byte(i))
+            out.push_byte(hb[i])
             i += 1
             continue
         }
 
-        if safe_html.byte(i) == '<' && api_str_starts_with_ci(safe_html, i, "<!--") {
+        if hb[i] == '<' && api_str_starts_with_ci(safe_html, i, "<!--") {
             let end_pos = std.text.find_sub_in(safe_html, i + 4, n, "-->")
             let next_i = match end_pos {
                 .Some(pos) => pos + 3
                 .None => n
             }
-            out.push_str_range(safe_html, i, next_i - i)
+            out.push_bytes(hb[i..next_i])
             i = next_i
             continue
         }
 
-        if safe_html.byte(i) == '<' {
+        if hb[i] == '<' {
             let .Some(tag_end) = api_find_html_tag_close(safe_html, i + 1) else {
-                out.push_str_range(safe_html, i, n - i)
+                out.push_bytes(hb[i..n])
                 break
             }
             let next_i = tag_end + 1
@@ -1832,7 +1882,7 @@ priv fn api_extract_html_body(html: str, base_url: str) -> (str, Vec<ArticleImag
                         skip_depth += 1
                     }
                 }
-                out.push_str_range(safe_html, i, next_i - i)
+                out.push_bytes(hb[i..next_i])
                 i = next_i
                 continue
             }
@@ -1840,7 +1890,7 @@ priv fn api_extract_html_body(html: str, base_url: str) -> (str, Vec<ArticleImag
             if !is_close && !self_closing && api_is_html_skip_tag(tag_name) {
                 skip_tag = tag_name
                 skip_depth = 1
-                out.push_str_range(safe_html, i, next_i - i)
+                out.push_bytes(hb[i..next_i])
                 i = next_i
                 continue
             }
@@ -1864,16 +1914,16 @@ priv fn api_extract_html_body(html: str, base_url: str) -> (str, Vec<ArticleImag
                 continue
             }
 
-            out.push_str_range(safe_html, i, next_i - i)
+            out.push_bytes(hb[i..next_i])
             i = next_i
             continue
         }
 
         let text_start = i
-        while i < n && safe_html.byte(i) != '<' {
+        while i < n && hb[i] != '<' {
             i += 1
         }
-        out.push_str_range(safe_html, text_start, i - text_start)
+        out.push_bytes(hb[text_start..i])
     }
 
     let plain = html_to_plain_text(out.into_str_lossy())

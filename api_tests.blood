@@ -784,3 +784,16 @@ test "rss cfg validates schemes and redacts query tokens in errors" {
         assert only_bad.is_empty()
     }
 }
+
+test "api_redact_urls_in_text strips query tokens and fragments" {
+    let raw = "connect failed for https://feeds.example/rss.xml?token=secret123#frag, retrying http://a.test/x?k=v later"
+    let redacted = api_redact_urls_in_text(raw)
+    assert redacted.contains("https://feeds.example/rss.xml")
+    assert redacted.contains("http://a.test/x")
+    assert !redacted.contains("secret123")
+    assert !redacted.contains("token=")
+    assert !redacted.contains("#frag")
+    assert !redacted.contains("?k=v")
+    assert redacted.contains("connect failed for ")
+    assert redacted.contains(" later")
+}

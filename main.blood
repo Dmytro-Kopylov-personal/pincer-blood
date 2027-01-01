@@ -372,13 +372,20 @@ priv fn main_is_bg_effect(eff: Effect) -> bool {
 }
 
 priv fn main_dispatch_effects(
+    mut app: App,
     io_sink: std.sync.Sink<Effect>,
     bg_sink: std.sync.Sink<Effect>,
     move effects: Vec<Effect>,
 ) {
     for eff in move effects {
         if main_is_bg_effect(eff) {
-            let _ = bg_sink.try_send(move eff)
+            let drop_img_url = match eff {
+                .FetchArticleImage { url, .. } => url.clone()
+                _ => ""
+            }
+            if bg_sink.try_send(move eff).is_err() && !drop_img_url.is_empty() {
+                let _ = app.loading_images.remove(drop_img_url)
+            }
         } else {
             let _ = io_sink.try_send(move eff)
         }
@@ -398,6 +405,9 @@ priv fn main_on_msg(
     io_sink: std.sync.Sink<Effect>,
     bg_sink: std.sync.Sink<Effect>,
 ) -> tui.Action needs { std.sys.Stdio } {
+    let is_tick = msg is .Tick
+    let had_toast = !app.toast_text.is_empty()
+    let had_debounce = app.preview_debounce_ticks > 0
     let resolved_msg = match move msg {
         .ClipboardOsc52 { seq, label } => {
             if (try std.sys.Stdio.write_out(seq)).is_ok() {
@@ -409,8 +419,22 @@ priv fn main_on_msg(
         other => other
     }
     let effects = app.apply_msg(move resolved_msg)
-    main_dispatch_effects(io_sink, bg_sink, move effects)
-    if app.quit { .Quit } else { .Redraw }
+    let had_effects = !effects.is_empty()
+    main_dispatch_effects(mut app, io_sink, bg_sink, move effects)
+    if app.quit {
+        return .Quit
+    }
+    if is_tick {
+        let toast_cleared = had_toast && app.toast_text.is_empty()
+        let debounce_fired = had_debounce && app.preview_debounce_ticks == 0
+        if app.has_active_animation() || toast_cleared || debounce_fired || had_effects {
+            .Redraw
+        } else {
+            .None
+        }
+    } else {
+        .Redraw
+    }
 }
 
 priv fn main_on_event(
@@ -434,7 +458,7 @@ priv fn main_on_event(
                 return .Quit
             }
             let effects = app.handle_key(code, mods)
-            main_dispatch_effects(io_sink, bg_sink, move effects)
+            main_dispatch_effects(mut app, io_sink, bg_sink, move effects)
             if app.quit { .Quit } else { .Redraw }
         }
         .Mouse { kind, col, .. } => {
@@ -443,7 +467,7 @@ priv fn main_on_event(
                 let split_x = (app.viewport_cols.to_u64() * 58) / 100
                 let in_preview = app.split_pane && app.viewport_cols >= 100 && col.to_u64() >= split_x
                 let effects = app.handle_scroll(ScrollInput { down, in_preview })
-                main_dispatch_effects(io_sink, bg_sink, move effects)
+                main_dispatch_effects(mut app, io_sink, bg_sink, move effects)
                 .Redraw
             } else {
                 .None
@@ -649,7 +673,7 @@ pub fn main() -> u8 {
             defer std.sync.Sink.release(move bg_sink)
 
             let initial_effects = app.start_initial_load()
-            main_dispatch_effects(io_sink, bg_sink, move initial_effects)
+            main_dispatch_effects(mut app, io_sink, bg_sink, move initial_effects)
 
             let state_path = state_file_path()
             let in_ssh = main_in_ssh()

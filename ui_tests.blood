@@ -46,6 +46,7 @@ priv fn ui_test_make_app() -> App {
     state.stories = ui_test_sample_stories()
     state.mark_read(state.stories[1].key())
     state.bookmarks = [state.stories[0].clone()]
+    state.bookmark_keys.insert(state.stories[0].key())
     state.status_msg = "Lobsters Hot — 3 stories (p.1)"
     state
 }

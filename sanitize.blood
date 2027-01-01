@@ -162,18 +162,19 @@ priv fn decode_entity_body(body: str) -> Option<u32> {
 /// Decodes common named HTML entities and decimal/hex numeric entities
 /// (UTF-8 / Unicode scalar safe).
 pub fn decode_html_entities(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let n = s.len()
+    let sb: [u8] = s
+    let n = sb.len
+    let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     while i < n {
-        let b = s.byte(i)
+        let b = sb[i]
         if b == '&' {
             let limit = std.num.min(n, i + 16)
             let semi: u64 = 0
             let found_semi: bool = false
             let j = i + 1
             while j < limit {
-                let c = s.byte(j)
+                let c = sb[j]
                 if c == ';' {
                     semi = j
                     found_semi = true
@@ -436,22 +437,23 @@ priv fn append_text_chunk(
 }
 
 priv fn normalize_blank_lines(text: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(text.len())
-    let n = text.len()
+    let tb: [u8] = text
+    let n = tb.len
+    let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     let seen_content = false
     let consecutive_blank: u64 = 0
     while i < n {
         let line_start = i
-        while i < n && text.byte(i) != '\n' {
+        while i < n && tb[i] != '\n' {
             i += 1
         }
         let line_end = i
-        if i < n && text.byte(i) == '\n' {
+        if i < n && tb[i] == '\n' {
             i += 1
         }
         // Trim trailing horizontal spaces on this line.
-        while line_end > line_start && (text.byte(line_end - 1) == ' ' || text.byte(line_end - 1) == '\t') {
+        while line_end > line_start && (tb[line_end - 1] == ' ' || tb[line_end - 1] == '\t') {
             line_end -= 1
         }
         let is_blank = line_end == line_start
@@ -468,7 +470,7 @@ priv fn normalize_blank_lines(text: str) -> str {
                     out.push_byte('\n')
                 }
             }
-            out.push_str_range(text, line_start, line_end - line_start)
+            out.push_bytes(tb[line_start..line_end])
             seen_content = true
             consecutive_blank = 0
         }
@@ -479,8 +481,9 @@ priv fn normalize_blank_lines(text: str) -> str {
 /// Converts HTML (HN comments, RSS descriptions, or full article pages) into
 /// clean readable plain text.
 pub fn html_to_plain_text(raw: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let n = raw.len()
+    let rb: [u8] = raw
+    let n = rb.len
+    let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     let in_pre: u64 = 0
     let pre_fence_opened = false
@@ -501,9 +504,9 @@ pub fn html_to_plain_text(raw: str) -> str {
     while i < n {
         // Inside a raw-text skip block (<script> or <style>): scan directly for closing tag.
         if skip_depth > 0 && san_is_raw_skip_tag(skip_tag) {
-            if raw.byte(i) == '<' && i + 2 < n && raw.byte(i + 1) == '/' && san_ascii_starts_with_ci(raw, i + 2, skip_tag) {
+            if rb[i] == '<' && i + 2 < n && rb[i + 1] == '/' && san_ascii_starts_with_ci(raw, i + 2, skip_tag) {
                 let after = i + 2 + skip_tag.len()
-                if after < n && (raw.byte(after) == '>' || san_is_ascii_ws(raw.byte(after))) {
+                if after < n && (rb[after] == '>' || san_is_ascii_ws(rb[after])) {
                     let close_end = san_find_tag_end(raw, i)
                     skip_depth = 0
                     skip_tag = ""
@@ -516,7 +519,7 @@ pub fn html_to_plain_text(raw: str) -> str {
         }
 
         // HTML comment: <!-- ... -->
-        if raw.byte(i) == '<' && san_ascii_starts_with_ci(raw, i, "<!--") {
+        if rb[i] == '<' && san_ascii_starts_with_ci(raw, i, "<!--") {
             let end_pos = std.text.find_sub_in(raw, i + 4, n, "-->")
             if end_pos is .Some(pos) {
                 i = pos + 3
@@ -526,7 +529,7 @@ pub fn html_to_plain_text(raw: str) -> str {
             continue
         }
 
-        if raw.byte(i) == '<' {
+        if rb[i] == '<' {
             let tag_end = san_find_tag_end(raw, i)
             let (is_close, tag_name, self_closing) = san_parse_tag_name(raw, i + 1, tag_end)
             let next_i = if tag_end < n { tag_end + 1 } else { n }
@@ -769,14 +772,14 @@ pub fn html_to_plain_text(raw: str) -> str {
 
         // Plain text run until next '<'.
         let text_start = i
-        while i < n && raw.byte(i) != '<' {
+        while i < n && rb[i] != '<' {
             i += 1
         }
         if skip_depth > 0 {
             continue
         }
         if in_inline_code {
-            code_buf.push_str_range(raw, text_start, i - text_start)
+            code_buf.push_bytes(rb[text_start..i])
             continue
         }
         append_text_chunk(

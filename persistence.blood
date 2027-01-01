@@ -719,14 +719,15 @@ pub fn load_disk_detail(cache_dir: str, feed: Feed, short_id: str) -> Option<Sto
     })
 }
 
-/// Prunes `.json` cache files in `cache_dir` when count exceeds `max_files`
-/// or total bytes exceed `max_total_bytes`.
+/// Prunes `.json` cache files in `cache_dir` oldest-first when count exceeds
+/// `max_files` or total bytes exceed `max_total_bytes`.
 pub fn prune_disk_cache(cache_dir: str, max_files: u64, max_total_bytes: u64) needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(cache_dir) catch {
         std.sys.IoError { .. } => return
     }
     let paths: Vec<str> = []
     let sizes: Vec<u64> = []
+    let mtimes: Vec<i64> = []
     let total_bytes: u64 = 0
     for ent in entries {
         let name = ent.name
@@ -738,15 +739,34 @@ pub fn prune_disk_cache(cache_dir: str, max_files: u64, max_total_bytes: u64) ne
         if !(st.kind is .File) { continue }
         paths.push(full)
         sizes.push(st.len)
+        mtimes.push(st.modified.ns)
         total_bytes += st.len
     }
+    // Insertion-sort indices by modified timestamp ascending (oldest first).
+    let order: Vec<u64> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() {
+        order.push(i)
+    }
+    let k: u64 = 1
+    while k < order.len() {
+        let key_idx = order[k]
+        let key_mt = mtimes[key_idx]
+        let j = k
+        while j > 0 && mtimes[order[j - 1]] > key_mt {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key_idx
+        k += 1
+    }
     let remaining = paths.len()
-    let idx: u64 = 0
-    while idx < paths.len() && (remaining > max_files || total_bytes > max_total_bytes) {
+    let pos: u64 = 0
+    while pos < order.len() && (remaining > max_files || total_bytes > max_total_bytes) {
+        let idx = order[pos]
         if (try std.sys.Fs.remove(paths[idx])) is .Ok(_) {
             if remaining > 0 { remaining -= 1 }
             if total_bytes >= sizes[idx] { total_bytes -= sizes[idx] } else { total_bytes = 0 }
         }
-        idx += 1
+        pos += 1
     }
 }

@@ -59,6 +59,7 @@ pub struct App {
 
     // Bookmarks & read tracking
     bookmarks: Vec<Story> = []
+    bookmark_keys: Set<str> = Set.new()
     read_keys: Set<str> = Set.new()
     read_order: Vec<str> = []
     recent_story_keys: Vec<str> = []
@@ -92,6 +93,8 @@ pub struct App {
 
     // Article view state
     article: Option<ArticleText> = .None
+    article_lines: Vec<str> = []
+    article_fence_before: Vec<bool> = []
     article_error: str = ""
     article_scroll: u64 = 0
     article_search: str = ""
@@ -224,6 +227,14 @@ pub fn App.new(cfg: UserConfig, persisted: PersistedState) -> App {
         }
     }
 
+    let bookmark_keys: Set<str> = Set.new()
+    for b in persisted.bookmarks {
+        let bk = b.key()
+        if !bk.is_empty() {
+            bookmark_keys.insert(move bk)
+        }
+    }
+
     let recent_limit = std.num.min<u64>(persisted.recent_story_keys.len(), APP_MAX_RECENT_KEYS)
     let recent_story_keys = persisted.recent_story_keys.slice(0, recent_limit)
 
@@ -247,6 +258,7 @@ pub fn App.new(cfg: UserConfig, persisted: PersistedState) -> App {
         inline_images: inline_images
         prefetch_max_pages: std.num.clamp<u64>(cfg.prefetch_max_pages, 1, 20)
         bookmarks: persisted.bookmarks.clone()
+        bookmark_keys: bookmark_keys
         read_keys: read_keys
         read_order: read_order
         recent_story_keys: recent_story_keys
@@ -273,7 +285,7 @@ pub fn App.enable_background_tasks(mut app: App) {
 pub fn App.seed_disk_stories(mut app: App, feed: Feed, page: u64, stories: Vec<Story>, age_secs: u64) {
     if stories.is_empty() { return }
     let ck = app_story_cache_key(feed, page)
-    app_cache_put_stories(mut app.story_cache, ck.clone(), stories.clone())
+    app_cache_put_stories(mut app.story_cache, mut app.story_cache_ticks, ck.clone(), stories.clone())
     let age_ticks = age_secs * 8
     let stamp = if app.tick_count >= age_ticks { app.tick_count - age_ticks } else { 0 }
     let effective_stamp = if age_secs < 60 {
@@ -302,17 +314,23 @@ pub fn App.start_initial_load(mut app: App) -> Vec<Effect> {
     fx
 }
 
+pub fn App.has_active_animation(app: App) -> bool {
+    app.loading_stories
+        || app.loading_detail
+        || app.loading_article
+        || app.loading_search
+        || app.preview_loading
+        || app.background_refreshing
+        || !app.loading_images.is_empty()
+        || app.profiling
+}
+
 pub fn App.is_read(app: App, key: str) -> bool {
     app.read_keys.contains(key)
 }
 
 pub fn App.is_bookmarked(app: App, key: str) -> bool {
-    for b in app.bookmarks {
-        if b.key() == key {
-            return true
-        }
-    }
-    false
+    app.bookmark_keys.contains(key)
 }
 
 pub fn App.mark_read(mut app: App, key: str) {
@@ -516,7 +534,7 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
             if req_id != app.stories_req_id { return [] }
             app.loading_stories = false
             let ck = app_story_cache_key(feed, page)
-            app_cache_put_stories(mut app.story_cache, ck.clone(), stories.clone())
+            app_cache_put_stories(mut app.story_cache, mut app.story_cache_ticks, ck.clone(), stories.clone())
             app.story_cache_ticks.insert(move ck, app.tick_count)
             let effects: Vec<Effect> = []
             if app.background_tasks {
@@ -563,7 +581,7 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
             if req_id != app.stories_req_id { return [] }
             app.loading_stories = false
             let ck = app_story_cache_key(feed, resolved_page)
-            app_cache_put_stories(mut app.story_cache, ck.clone(), stories.clone())
+            app_cache_put_stories(mut app.story_cache, mut app.story_cache_ticks, ck.clone(), stories.clone())
             app.story_cache_ticks.insert(move ck, app.tick_count)
             let effects: Vec<Effect> = []
             if app.background_tasks {
@@ -589,7 +607,7 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
         .StoriesPrefetched { feed, page, stories } => {
             if stories.is_empty() { return [] }
             let ck = app_story_cache_key(feed, page)
-            app_cache_put_stories(mut app.story_cache, ck.clone(), stories.clone())
+            app_cache_put_stories(mut app.story_cache, mut app.story_cache_ticks, ck.clone(), stories.clone())
             app.story_cache_ticks.insert(move ck, app.tick_count)
             if app.background_tasks {
                 return [Effect.SaveDiskStories { feed, page, stories }]
@@ -601,7 +619,7 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
             app.background_refreshing = false
             if stories.is_empty() { return [] }
             let ck = app_story_cache_key(feed, page)
-            app_cache_put_stories(mut app.story_cache, ck.clone(), stories.clone())
+            app_cache_put_stories(mut app.story_cache, mut app.story_cache_ticks, ck.clone(), stories.clone())
             app.story_cache_ticks.insert(move ck, app.tick_count)
             if app.background_tasks {
                 return [Effect.SaveDiskStories { feed, page, stories }]
@@ -685,7 +703,7 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
             } else {
                 []
             }
-            app.article = .Some(article)
+            app_set_article(mut app, .Some(article))
             app.article_scroll = 0
             app.lightbox_idx = 0
             app_set_status(mut app, .Info, "Article ($wc words, ~$mins min read)")
@@ -695,7 +713,7 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
             let _ = story_key
             if req_id != app.article_req_id { return [] }
             app.loading_article = false
-            app.article = .None
+            app_set_article(mut app, .None)
             app.article_error = error.clone()
             app_set_status(mut app, .Error, "Failed to load article: $error")
             []
@@ -713,7 +731,7 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
             let _ = req_id
             let _ = story_key
             let _ = app.loading_images.remove(url)
-            app.article_image_errors.insert(move url, move error)
+            app_cache_put_image_error(mut app.article_image_errors, move url, move error)
             []
         }
         .SearchLoaded { req_id, query, stories } => {
@@ -1430,9 +1448,11 @@ priv fn app_handle_list_key(mut app: App, code: u32, has_shift: bool) -> Vec<Eff
                     }
                 }
                 app.bookmarks = kept
+                let _ = app.bookmark_keys.remove(key)
                 app_clamp_selection(mut app)
                 app_set_toast(mut app, "Removed bookmark", false)
             } else {
+                app.bookmark_keys.insert(move key)
                 app.bookmarks.push(move story)
                 app_set_toast(mut app, "Bookmarked story", false)
             }
@@ -1715,26 +1735,34 @@ priv fn app_handle_comments_key(mut app: App, code: u32) -> Vec<Effect> {
     if code == 76 {
         let links: Vec<ArticleLink> = []
         if app.selected_comment() is .Some(c) {
-            links = app_extract_simple_urls(c.comment_plain)
+            links = extract_web_urls(c.comment_plain)
         }
         if links.is_empty() {
+            let seen: Set<str> = Set.new()
             for c in app.comments {
-                let cl = app_extract_simple_urls(c.comment_plain)
+                if links.len() >= 40 { break }
+                let cl = extract_web_urls(c.comment_plain)
                 for l in cl {
-                    if !app_links_contain_url(links, l.url) {
+                    if links.len() >= 40 { break }
+                    if !seen.contains(l.url) {
+                        let _ = seen.insert(l.url.clone())
                         links.push(l.clone())
                     }
                 }
             }
             if app.active_story is .Some(st) {
-                let sl = app_extract_simple_urls(st.description_plain)
-                for l in sl {
-                    if !app_links_contain_url(links, l.url) {
-                        links.push(l.clone())
+                if links.len() < 40 {
+                    let sl = extract_web_urls(st.description_plain)
+                    for l in sl {
+                        if links.len() >= 40 { break }
+                        if !seen.contains(l.url) {
+                            let _ = seen.insert(l.url.clone())
+                            links.push(l.clone())
+                        }
                     }
                 }
                 let su = st.target_url()
-                if !su.is_empty() && !app_links_contain_url(links, su) {
+                if links.len() < 40 && !su.is_empty() && !seen.contains(su) {
                     links.push(ArticleLink { url: su, label: st.title.clone() })
                 }
             }
@@ -1899,7 +1927,7 @@ priv fn app_handle_article_key(mut app: App, code: u32) -> Vec<Effect> {
                 app.overlay = .LinkPicker
                 return []
             }
-            let extracted = app_extract_simple_urls(art.text)
+            let extracted = extract_web_urls(art.text)
             if !extracted.is_empty() {
                 app.picker_links = extracted
                 app.picker_idx = 0
@@ -2105,6 +2133,9 @@ priv fn app_maybe_prefetch_next(mut app: App, feed: Feed, page: u64, mut effects
     if next_page > app.prefetch_max_pages { return }
     let pk = app_story_cache_key(feed, next_page)
     if app.story_cache.contains(pk) || app.prefetched_pages.contains(pk) { return }
+    if app.prefetched_pages.len() >= 64 {
+        app.prefetched_pages = Set.new()
+    }
     app.prefetched_pages.insert(pk)
     effects.push(Effect.PrefetchStories {
         feed: feed
@@ -2271,7 +2302,11 @@ priv fn app_open_comments_for_story(mut app: App, story: Story, bypass_cache: bo
     let effects: Vec<Effect> = []
     let key = story.key()
     app.mark_read(key)
-    effects.push(app_make_save_effect(app))
+    if app.background_tasks {
+        app.state_dirty = true
+    } else {
+        effects.push(app_make_save_effect(app))
+    }
 
     app.view = .Comments
     app.active_story = .Some(story.clone())
@@ -2311,7 +2346,11 @@ priv fn app_open_article_for_story(mut app: App, story: Story, bypass_cache: boo
     let effects: Vec<Effect> = []
     let key = story.key()
     app.mark_read(key)
-    effects.push(app_make_save_effect(app))
+    if app.background_tasks {
+        app.state_dirty = true
+    } else {
+        effects.push(app_make_save_effect(app))
+    }
 
     app.view = .Article
     app.active_story = .Some(story.clone())
@@ -2324,7 +2363,7 @@ priv fn app_open_article_for_story(mut app: App, story: Story, bypass_cache: boo
             if app.inline_images && !art.images.is_empty() {
                 app_queue_article_images_into(mut app, key, art, mut effects)
             }
-            app.article = .Some(art)
+            app_set_article(mut app, .Some(art))
             app.loading_article = false
             app.article_req_id = app_alloc_req_id(mut app)
             app_set_status(mut app, .Info, "Article loaded (cached)")
@@ -2332,7 +2371,7 @@ priv fn app_open_article_for_story(mut app: App, story: Story, bypass_cache: boo
         }
     }
 
-    app.article = .None
+    app_set_article(mut app, .None)
     app.article_error = ""
     app.loading_article = true
     let req_id = app_alloc_req_id(mut app)
@@ -2362,7 +2401,7 @@ priv fn app_open_article_url(mut app: App, url: str, label: str, bypass_cache: b
             } else {
                 []
             }
-            app.article = .Some(art)
+            app_set_article(mut app, .Some(art))
             app.loading_article = false
             app.article_req_id = app_alloc_req_id(mut app)
             app_set_status(mut app, .Info, "Article loaded (cached)")
@@ -2370,7 +2409,7 @@ priv fn app_open_article_url(mut app: App, url: str, label: str, bypass_cache: b
         }
     }
 
-    app.article = .None
+    app_set_article(mut app, .None)
     app.article_error = ""
     app.loading_article = true
     let req_id = app_alloc_req_id(mut app)
@@ -2495,7 +2534,34 @@ priv fn app_sync_comment_scroll(mut app: App) {
     }
 }
 
+priv fn app_set_article(mut app: App, move art_opt: Option<ArticleText>) {
+    match move art_opt {
+        .Some(art) => {
+            let lines = art.text.lines()
+            let fence_before: Vec<bool> = Vec.with_capacity(lines.len())
+            let in_fence = false
+            for ln in lines {
+                fence_before.push(in_fence)
+                if ln.trim().starts_with("```") {
+                    in_fence = !in_fence
+                }
+            }
+            app.article_lines = lines
+            app.article_fence_before = fence_before
+            app.article = .Some(move art)
+        }
+        .None => {
+            app.article_lines = []
+            app.article_fence_before = []
+            app.article = .None
+        }
+    }
+}
+
 priv fn app_article_max_scroll(app: App) -> u64 {
+    if !app.article_lines.is_empty() {
+        return if app.article_lines.len() > 1 { app.article_lines.len() - 1 } else { 0 }
+    }
     let .Some(art) = app.article else { return 0 }
     let lines = art.text.lines()
     if lines.len() > 1 { lines.len() - 1 } else { 0 }
@@ -2525,8 +2591,12 @@ priv fn app_jump_comment_search(mut app: App, from_start: bool) {
 priv fn app_jump_article_search(mut app: App, from_start: bool) {
     let q = std.text.lower(app.article_search.trim())
     if q.is_empty() { return }
-    let .Some(art) = app.article else { return }
-    let lines = art.text.lines()
+    let lines: Vec<str> = if !app.article_lines.is_empty() {
+        app.article_lines.clone()
+    } else {
+        let .Some(art) = app.article else { return }
+        art.text.lines()
+    }
     if lines.is_empty() { return }
 
     let start = if from_start { 0 } else { (app.article_scroll + 1) % lines.len() }
@@ -2542,12 +2612,18 @@ priv fn app_jump_article_search(mut app: App, from_start: bool) {
 
 // --- Bounded LRU Map Helpers ---
 
-priv fn app_cache_put_stories(mut m: Map<str, Vec<Story>>, move key: str, move val: Vec<Story>) {
+priv fn app_cache_put_stories(
+    mut m: Map<str, Vec<Story>>,
+    mut ticks: Map<str, u64>,
+    move key: str,
+    move val: Vec<Story>,
+) {
     if m.contains(key) {
         let _ = m.shift_remove(key)
     } else if m.len() >= APP_MAX_STORY_CACHE {
         let oldest = m.keys_view()[0].clone()
         let _ = m.shift_remove(oldest)
+        let _ = ticks.remove(oldest)
     }
     m.insert(move key, move val)
 }
@@ -2573,6 +2649,16 @@ priv fn app_cache_put_article(mut m: Map<str, ArticleText>, move key: str, move 
 }
 
 priv fn app_cache_put_image(mut m: Map<str, DecodedImage>, move key: str, move val: DecodedImage) {
+    if m.contains(key) {
+        let _ = m.shift_remove(key)
+    } else if m.len() >= APP_MAX_IMAGE_CACHE {
+        let oldest = m.keys_view()[0].clone()
+        let _ = m.shift_remove(oldest)
+    }
+    m.insert(move key, move val)
+}
+
+priv fn app_cache_put_image_error(mut m: Map<str, str>, move key: str, move val: str) {
     if m.contains(key) {
         let _ = m.shift_remove(key)
     } else if m.len() >= APP_MAX_IMAGE_CACHE {
@@ -2612,55 +2698,4 @@ priv fn app_is_printable_scalar(code: u32) -> bool {
     if code >= 160 && code < 55296 { return true }
     if code > 63743 && code <= 1114111 { return true }
     false
-}
-
-priv fn app_links_contain_url(links: Vec<ArticleLink>, url: str) -> bool {
-    for l in links {
-        if l.url == url { return true }
-    }
-    false
-}
-
-priv fn app_is_url_stop_byte(b: u8) -> bool {
-    b <= 32 || b == 60 || b == 62 || b == 34 || b == 39
-}
-
-priv fn app_is_url_trailing_punct(b: u8) -> bool {
-    b == 46 || b == 44 || b == 59 || b == 58 || b == 33 || b == 63 || b == 41 || b == 93 || b == 125
-}
-
-priv fn app_extract_simple_urls(text: str) -> Vec<ArticleLink> {
-    let links: Vec<ArticleLink> = []
-    let n = text.len()
-    let i: u64 = 0
-    while i < n {
-        let rest = text[i..n]
-        let is_http = rest.starts_with("https://") || rest.starts_with("http://")
-        if !is_http {
-            i += 1
-            while i < n && !text.is_char_boundary(i) {
-                i += 1
-            }
-            continue
-        }
-        let start = i
-        let end = i
-        while end < n {
-            if app_is_url_stop_byte(text.byte(end)) {
-                break
-            }
-            end += 1
-        }
-        while end > start && app_is_url_trailing_punct(text.byte(end - 1)) {
-            end -= 1
-        }
-        if end > start + 8 {
-            let url = text[start..end].clone()
-            if !app_links_contain_url(links, url) {
-                links.push(ArticleLink { url: url.clone(), label: url })
-            }
-        }
-        i = if end > start { end } else { start + 1 }
-    }
-    links
 }

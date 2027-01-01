@@ -1,0 +1,166 @@
+namespace pincer
+
+priv fn bench_build_html_article() -> str {
+    let out = std.text.with_capacity(14_000)
+    out.push("<html><head><style>.nav{color:red;display:none;}</style><script>var x = 'skip me <div>fake</div>';</script></head><body><article>")
+    for i in 0..24 {
+        out.push("<h2>Section $i: Effect Systems &amp; Performance</h2>")
+        out.push("<p>Read the <a href=\"https://blood-lang.org/docs/section-$i\">official guide</a> for details on zero-copy slices &mdash; built for speed &amp; safety. Also check <code>std.bytes.Bytes</code> and &#x201C;quoted&#x201D; text.</p>")
+        out.push("<blockquote><p>Explicit effects make testing and refactoring dramatically simpler across large codebases.</p></blockquote>")
+        out.push("<pre><code class=\"language-rust\">fn step_$i(acc: u64) -&gt; u64 {\n    let next = acc + $i;\n    next * 2\n}</code></pre>")
+    }
+    out.push("</article></body></html>")
+    out
+}
+
+priv fn bench_build_url_comment() -> str {
+    let out = std.text.with_capacity(3_000)
+    for i in 0..25 {
+        let host = if i % 5 == 0 { "https://www.example.com/path/$i." } else { "https://docs.blood-lang.org/page/$i?a=1&b=2," }
+        out.push("Paragraph $i mentions ($host) and also \"https://www.example.com/path/0\" for reference. ")
+    }
+    out
+}
+
+pub fn bench_html_to_plain_text(mut b: std.perf.Bencher) -> u64 {
+    let html = bench_build_html_article()
+    let acc: u64 = 0
+    while b.step() {
+        let plain = html_to_plain_text(html)
+        acc = acc.wrapping_add(plain.len())
+    }
+    acc
+}
+
+pub fn bench_extract_urls(mut b: std.perf.Bencher) -> u64 {
+    let text = bench_build_url_comment()
+    let acc: u64 = 0
+    while b.step() {
+        let links = extract_web_urls(text)
+        acc = acc.wrapping_add(links.len())
+    }
+    acc
+}
+
+pub fn bench_draw_list_cozy_bookmarked(mut b: std.perf.Bencher) -> u64 {
+    let stories: Vec<Story> = []
+    for i in 0..60 {
+        stories.push(Story {
+            short_id: "s$i"
+            title: "Bench Story $i about Blood TUI rendering performance"
+            url: "https://example.org/post/$i"
+            score: (i * 7).to_i64()
+            comment_count: (i * 3).to_i64()
+            tags: ["blood", "tui", "perf"]
+            submitter_user: "user$i"
+            comments_url: "https://lobste.rs/s/s$i"
+            feed: if i % 2 == 0 { Feed.Hottest } else { Feed.HnTop }
+        })
+    }
+    let bookmarks: Vec<Story> = []
+    for i in 0..250 {
+        bookmarks.push(Story {
+            short_id: "bm$i"
+            title: "Saved Bookmark $i"
+            url: "https://saved.example/$i"
+            feed: Feed.HnTop
+        })
+    }
+    let app = App.new(UserConfig { density: "cozy" }, PersistedState { bookmarks: bookmarks })
+    app.stories = stories
+    app.selected = 12
+    app.local_filter = "Blood"
+    let ta = tui.TestApp.new<Msg>(120, 36)
+    let acc: u64 = 0
+    while b.step() {
+        let _ = ta.draw { mut v => draw_app(app, mut v) }
+        acc = acc.wrapping_add(ta.rt.last_len())
+    }
+    acc
+}
+
+pub fn bench_draw_comments_deep_jump(mut b: std.perf.Bencher) -> u64 {
+    let comments: Vec<Comment> = []
+    for i in 0..220 {
+        let depth: u64 = (i % 5)
+        comments.push(Comment {
+            short_id: "c$i"
+            comment_plain: "Comment #$i discusses how declarative TUI layout interacts with wrapping, caching, and scroll window calculation. See https://example.org/c/$i for benchmarks."
+            score: ((i * 5) % 120).to_i64()
+            depth: depth
+            commenting_user: "author$i"
+        })
+    }
+    let app = App.new(UserConfig {}, PersistedState {})
+    app.view = .Comments
+    app.active_story = .Some(Story {
+        short_id: "root"
+        title: "Deep Comment Thread Benchmark"
+        url: "https://example.org/thread"
+        score: 340
+        comment_count: 220
+        submitter_user: "opuser"
+        feed: .HnTop
+    })
+    app.comments = comments
+    app.comment_selected = 200
+    app.comment_scroll = 0
+    let ta = tui.TestApp.new<Msg>(120, 36)
+    let acc: u64 = 0
+    while b.step() {
+        let _ = ta.draw { mut v => draw_app(app, mut v) }
+        acc = acc.wrapping_add(ta.rt.last_len())
+    }
+    acc
+}
+
+pub fn bench_draw_article_with_image(mut b: std.perf.Bencher) -> u64 {
+    let text = std.text.with_capacity(12_000)
+    text.push("# Performance Study\n\n")
+    for i in 0..140 {
+        if i == 75 {
+            text.push("[[PINCER_IMG:0]]\n\n")
+        }
+        if i % 15 == 0 {
+            text.push("```rust\nlet x = $i;\n```\n\n")
+        } else {
+            text.push("Line $i of the article explains bounded image decoding, halfblock rendering, and line caching for smooth terminal scrolling.\n")
+        }
+    }
+    let px: Vec<u8> = Vec.with_capacity(160 * 100 * 4)
+    for y in 0..100 {
+        for x in 0..160 {
+            px.push(((x * 2) % 256).to_u8())
+            px.push(((y * 2) % 256).to_u8())
+            px.push((((x + y) * 3) % 256).to_u8())
+            px.push(255)
+        }
+    }
+    let img_url = "https://example.org/chart.png"
+    let app = App.new(UserConfig {}, PersistedState {})
+    app.view = .Article
+    app.inline_images = true
+    app.article = .Some(ArticleText {
+        title: "Performance Study"
+        url: "https://example.org/perf"
+        text: text
+        images: [ArticleImage { url: img_url.clone(), alt: "Chart" }]
+        word_count: 1500
+        read_mins: 8
+    })
+    app.article_images.insert(img_url, DecodedImage {
+        url: "https://example.org/chart.png"
+        alt: "Chart"
+        width: 160
+        height: 100
+        pixels: px
+    })
+    app.article_scroll = 150
+    let ta = tui.TestApp.new<Msg>(120, 36)
+    let acc: u64 = 0
+    while b.step() {
+        let _ = ta.draw { mut v => draw_app(app, mut v) }
+        acc = acc.wrapping_add(ta.rt.last_len())
+    }
+    acc
+}

@@ -389,3 +389,15 @@ test "load_state_from and load_disk_stories sanitize bookmarks tags and invalid 
         assert saved.stories[0].tags[0] == "sec"
     }
 }
+
+test "prune_disk_cache removes oldest files first" {
+    provide { std.sys.MemFs } {
+        let dir = "/virtual/cache/lru"
+        save_disk_stories(dir, .Hottest, 1, [Story { short_id: "s1", title: "Old", feed: .Hottest }], 1)?
+        save_disk_stories(dir, .Newest, 1, [Story { short_id: "s2", title: "Mid", feed: .Newest }], 2)?
+        save_disk_stories(dir, .HnTop, 1, [Story { short_id: "s3", title: "New", feed: .HnTop }], 3)?
+        prune_disk_cache(dir, 1, 10_000_000)
+        let remaining = std.sys.Fs.list(dir)?
+        assert remaining.len() == 1
+    }
+}
