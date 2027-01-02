@@ -637,6 +637,70 @@ test "ui image lightbox overlay renders counter halfblocks caption hints and bac
     assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
 }
 
+test "ui native kitty image mode emits canvas placeholders and falls back on ansi theme" {
+    let state = ui_test_make_app()
+    state.view = .Article
+    state.image_mode = .Kitty
+    state.cell_px_w = 9
+    state.cell_px_h = 18
+    state.active_story = .Some(state.stories[0].clone())
+    let img_url = "https://example.org/photos/retina.png"
+    state.article = .Some(ArticleText {
+        title: "Retina Graphics"
+        url: "https://example.org/article/retina"
+        text: "Intro paragraph\n\n[[PINCER_IMG:0]]\n\nOutro paragraph"
+        images: [ArticleImage { url: img_url.clone(), alt: "Retina Diagram" }]
+        word_count: 100
+        read_mins: 1
+    })
+    let fake_png: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4]
+    state.article_images.insert(img_url.clone(), DecodedImage {
+        url: img_url.clone()
+        alt: "Retina Diagram"
+        width: 800
+        height: 400
+        pixels: []
+        png_bytes: fake_png
+    })
+
+    // 1. Inline article view emits canvas placeholder, no halfblocks, and shows Kitty badge
+    let ta = tui.TestApp.new<Msg>(120, 36)
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert !ta.contains("▀")
+    assert ta.contains("Kitty")
+    assert ta.contains("800x400")
+    assert tui.canvas_area_by_tag(ta.rt.view.decl, ta.rt.laid, GFX_TAG_INLINE_BASE) is .Some(_)
+    let desired_inline = gfx_collect_desired(state, ta.rt.view.decl, ta.rt.laid)
+    assert desired_inline.len() == 1
+    assert desired_inline[0].url == img_url
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    // 2. Lightbox overlay emits canvas placeholder and shows Kitty badge
+    state.overlay = .ImageLightbox
+    state.lightbox_idx = 0
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert !ta.contains("▀")
+    assert ta.contains("Kitty")
+    assert tui.canvas_area_by_tag(ta.rt.view.decl, ta.rt.laid, GFX_TAG_LIGHTBOX) is .Some(_)
+    let desired_lb = gfx_collect_desired(state, ta.rt.view.decl, ta.rt.laid)
+    assert desired_lb.len() == 1
+    assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
+
+    // 3. ANSI theme falls back to halfblocks
+    state.theme = .Ansi
+    state.article_images.insert(img_url.clone(), DecodedImage {
+        url: img_url.clone()
+        alt: "Retina Diagram"
+        width: 4
+        height: 4
+        pixels: ui_test_make_4x4_image(img_url, "Retina Diagram").pixels
+        png_bytes: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    })
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert ta.contains("▀")
+    assert gfx_collect_desired(state, ta.rt.view.decl, ta.rt.laid).is_empty()
+}
+
 test "ui parity: source chip profiling code blocks article error and floating toast" {
     let state = ui_test_make_app()
     state.profiling = true

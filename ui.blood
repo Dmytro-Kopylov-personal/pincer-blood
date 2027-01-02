@@ -1918,12 +1918,10 @@ priv fn ui_draw_link_picker_overlay(app: App, p: Palette, vw: u16, vh: u16, mut 
 }
 
 priv fn ui_draw_lightbox_overlay(app: App, p: Palette, vw: u16, vh: u16, mut v: tui.View<Msg>) {
-    let modal_w: u16 = std.num.min<u16>(106, if vw > 4 { vw - 4 } else { vw })
+    let modal_w: u16 = std.num.min<u16>(144, if vw > 4 { vw - 4 } else { vw })
     let modal_max_h: u16 = if vh > 2 { vh - 2 } else { vh }
-    let img_max_cols: u64 = std.num.min<u64>(if vw > 10 { (vw - 10).to_u64() } else { 1 }, 100)
-    let raw_max_rows: u64 = std.num.min<u64>(if vh > 10 { (vh - 10).to_u64() } else { 1 }, 28)
-    let avail_img_rows: u64 = if modal_max_h > 9 { (modal_max_h - 9).to_u64() } else { 1 }
-    let img_max_rows: u64 = std.num.min<u64>(raw_max_rows, avail_img_rows)
+    let img_max_cols: u64 = if modal_w > 6 { (modal_w - 6).to_u64() } else { 1 }
+    let img_max_rows: u64 = if modal_max_h > 8 { (modal_max_h - 8).to_u64() } else { 1 }
 
     let total: u64 = if app.article is .Some(art) { art.images.len() } else { 0 }
     let cur_opt = app.current_lightbox_image()
@@ -1961,42 +1959,76 @@ priv fn ui_draw_lightbox_overlay(app: App, p: Palette, vw: u16, vh: u16, mut v: 
 
             let dims_prefix = ""
             if app.article_images.get_view(img_meta.url) is .Some(decoded) {
-                dims_prefix = "${decoded.width}x${decoded.height} · "
-                let (tcols, _trows) = ui_halfblock_target_size(
-                    decoded.width.to_u64(),
-                    decoded.height.to_u64(),
-                    img_max_cols,
-                    img_max_rows,
-                )
-                if tcols > 0 {
-                    v.row(tui.Box {
-                        width: .Fill
-                        justify: .Center
-                        background: p.overlay_bg
-                        clip: true
-                    }) { mut v =>
-                        v.col(tui.Box {
-                            width: .fixed(tcols.to_u16())
+                if ui_use_native_image(app, decoded) {
+                    let proto = app.image_mode.label()
+                    dims_prefix = "${decoded.width}x${decoded.height} · $proto · "
+                    let (tcols, trows) = ui_image_target_cells(
+                        decoded.width.to_u64(),
+                        decoded.height.to_u64(),
+                        img_max_cols,
+                        img_max_rows,
+                        app.cell_px_w,
+                        app.cell_px_h,
+                    )
+                    if tcols > 0 && trows > 0 {
+                        v.row(tui.Box {
+                            width: .Fill
+                            justify: .Center
                             background: p.overlay_bg
                             clip: true
                         }) { mut v =>
-                            let _ = ui_draw_halfblock_image(
-                                decoded,
-                                img_max_cols,
-                                img_max_rows,
-                                app.theme,
-                                app.high_contrast,
-                                p.overlay_bg,
-                                mut v,
-                            )
+                            v.canvas("img_lightbox", tui.CanvasOptions {
+                                background: p.overlay_bg
+                                tag: GFX_TAG_LIGHTBOX
+                                width: .fixed(tcols.to_u16())
+                                height: .fixed(trows.to_u16())
+                            })
                         }
+                    } else {
+                        v.text("Empty image buffer", tui.TextOptions {
+                            foreground: p.muted
+                            background: p.overlay_bg
+                            italic: true
+                        })
                     }
                 } else {
-                    v.text("Empty image buffer", tui.TextOptions {
-                        foreground: p.muted
-                        background: p.overlay_bg
-                        italic: true
-                    })
+                    dims_prefix = "${decoded.width}x${decoded.height} · "
+                    let (tcols, _trows) = ui_halfblock_target_size(
+                        decoded.width.to_u64(),
+                        decoded.height.to_u64(),
+                        img_max_cols,
+                        img_max_rows,
+                    )
+                    if tcols > 0 {
+                        v.row(tui.Box {
+                            width: .Fill
+                            justify: .Center
+                            background: p.overlay_bg
+                            clip: true
+                        }) { mut v =>
+                            v.col(tui.Box {
+                                width: .fixed(tcols.to_u16())
+                                background: p.overlay_bg
+                                clip: true
+                            }) { mut v =>
+                                let _ = ui_draw_halfblock_image(
+                                    decoded,
+                                    img_max_cols,
+                                    img_max_rows,
+                                    app.theme,
+                                    app.high_contrast,
+                                    p.overlay_bg,
+                                    mut v,
+                                )
+                            }
+                        }
+                    } else {
+                        v.text("Empty image buffer", tui.TextOptions {
+                            foreground: p.muted
+                            background: p.overlay_bg
+                            italic: true
+                        })
+                    }
                 }
             } else if app.loading_images.contains(img_meta.url) {
                 let glyph = tui.kit.spinner_glyph(app.spinner_frame)
@@ -2061,6 +2093,46 @@ priv fn ui_draw_lightbox_overlay(app: App, p: Palette, vw: u16, vh: u16, mut v: 
 
 // --- Inline Article Image Block & Truecolor Halfblock Renderer ---
 
+priv fn ui_use_native_image(app: App, decoded: DecodedImage) -> bool {
+    app.image_mode != .Blocks && app.theme != .Ansi && !app.high_contrast && !decoded.png_bytes.is_empty()
+}
+
+/// Computes aspect-preserving `(target_cols, target_rows)` in terminal cells
+/// using the terminal's actual cell pixel aspect ratio (`cell_px_w x cell_px_h`).
+fn ui_image_target_cells(
+    img_w: u64,
+    img_h: u64,
+    max_cols: u64,
+    max_rows: u64,
+    cell_px_w: u16,
+    cell_px_h: u16,
+) -> (u64, u64) {
+    if img_w == 0 || img_h == 0 || max_cols == 0 || max_rows == 0 {
+        return (0, 0)
+    }
+    let cw = std.num.max<u64>(cell_px_w.to_u64(), 1)
+    let ch = std.num.max<u64>(cell_px_h.to_u64(), 1)
+    let max_px_w = max_cols * cw
+    let max_px_h = max_rows * ch
+    if img_w <= max_px_w && img_h <= max_px_h {
+        let cols = std.num.clamp<u64>((img_w + cw - 1) / cw, 1, max_cols)
+        let rows = std.num.clamp<u64>((img_h + ch - 1) / ch, 1, max_rows)
+        return (cols, rows)
+    }
+    let px_w: u64 = 1
+    let px_h: u64 = 1
+    if img_w * max_px_h >= img_h * max_px_w {
+        px_w = max_px_w
+        px_h = std.num.max<u64>(1, (img_h * max_px_w + img_w / 2) / img_w)
+    } else {
+        px_h = max_px_h
+        px_w = std.num.max<u64>(1, (img_w * max_px_h + img_h / 2) / img_h)
+    }
+    let cols = std.num.clamp<u64>((px_w + cw / 2) / cw, 1, max_cols)
+    let rows = std.num.clamp<u64>((px_h + ch / 2) / ch, 1, max_rows)
+    (cols, rows)
+}
+
 priv fn ui_draw_article_image_block(
     app: App,
     art: ArticleText,
@@ -2095,9 +2167,10 @@ priv fn ui_draw_article_image_block(
     }
 
     if app.article_images.get_view(img_meta.url) is .Some(decoded) {
-        let max_cols = if col_w > 4 { std.num.min<u64>(col_w - 4, 68) } else { 1 }
+        let max_cols = if col_w > 4 { std.num.min<u64>(col_w - 4, 82) } else { 1 }
         if rem_rows >= 2 && decoded.width > 0 && decoded.height > 0 {
-            let max_rows = std.num.min<u64>(12, rem_rows - 1)
+            let max_rows = std.num.min<u64>(22, rem_rows - 1)
+            let use_native = ui_use_native_image(app, decoded)
             let drawn_rows: u64 = 0
             v.col(tui.Box {
                 width: .Fill
@@ -2107,21 +2180,48 @@ priv fn ui_draw_article_image_block(
                 background: p.bg
                 clip: true
             }) { mut v =>
-                drawn_rows = ui_draw_halfblock_image(
-                    decoded,
-                    max_cols,
-                    max_rows,
-                    app.theme,
-                    app.high_contrast,
-                    p.bg,
-                    mut v,
-                )
-                v.text("[IMG ${img_idx + 1}/$total] $alt_short · ${decoded.width}x${decoded.height} · press i for lightbox", tui.TextOptions {
-                    foreground: p.muted
-                    background: p.bg
-                    italic: true
-                    cut: .Right
-                })
+                if use_native {
+                    let (tcols, trows) = ui_image_target_cells(
+                        decoded.width.to_u64(),
+                        decoded.height.to_u64(),
+                        max_cols,
+                        max_rows,
+                        app.cell_px_w,
+                        app.cell_px_h,
+                    )
+                    if tcols > 0 && trows > 0 {
+                        v.canvas("img_inline_$img_idx", tui.CanvasOptions {
+                            background: p.bg
+                            tag: GFX_TAG_INLINE_BASE + img_idx.to_u32()
+                            width: .fixed(tcols.to_u16())
+                            height: .fixed(trows.to_u16())
+                        })
+                        drawn_rows = trows
+                    }
+                    let proto = app.image_mode.label()
+                    v.text("[IMG ${img_idx + 1}/$total] $alt_short · ${decoded.width}x${decoded.height} · $proto · press i for lightbox", tui.TextOptions {
+                        foreground: p.muted
+                        background: p.bg
+                        italic: true
+                        cut: .Right
+                    })
+                } else {
+                    drawn_rows = ui_draw_halfblock_image(
+                        decoded,
+                        max_cols,
+                        max_rows,
+                        app.theme,
+                        app.high_contrast,
+                        p.bg,
+                        mut v,
+                    )
+                    v.text("[IMG ${img_idx + 1}/$total] $alt_short · ${decoded.width}x${decoded.height} · press i for lightbox", tui.TextOptions {
+                        foreground: p.muted
+                        background: p.bg
+                        italic: true
+                        cut: .Right
+                    })
+                }
             }
             return drawn_rows + 1
         }

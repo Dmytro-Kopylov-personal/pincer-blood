@@ -3,7 +3,7 @@ namespace pincer
 priv const APP_MAX_STORY_CACHE: u64 = 50
 priv const APP_MAX_DETAIL_CACHE: u64 = 64
 priv const APP_MAX_ARTICLE_CACHE: u64 = 32
-priv const APP_MAX_IMAGE_CACHE: u64 = 32
+priv const APP_MAX_IMAGE_CACHE: u64 = 16
 priv const APP_MAX_READ_KEYS: u64 = 2000
 priv const APP_MAX_RECENT_KEYS: u64 = 10
 priv const APP_TOAST_DURATION_TICKS: u64 = 30
@@ -75,6 +75,9 @@ pub struct App {
     theme_before_picker: ThemeId = .Dark
     theme_picker_idx: u64 = 0
     high_contrast: bool = false
+    image_mode: ImageRenderMode = .Blocks
+    cell_px_w: u16 = 8
+    cell_px_h: u16 = 16
 
     // Comments view state
     active_story: Option<Story> = .None
@@ -280,6 +283,18 @@ pub fn App.new(cfg: UserConfig, persisted: PersistedState) -> App {
 /// and periodic dirty autosave (enabled by `main.blood`, off by default in unit tests).
 pub fn App.enable_background_tasks(mut app: App) {
     app.background_tasks = true
+}
+
+/// Updates cached terminal cell pixel dimensions from a host `Winsize` report.
+pub fn App.update_cell_pixels(mut app: App, ws: terminal.Winsize) {
+    if ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
+        let cw = ws.ws_xpixel.to_u64() / ws.ws_col.to_u64()
+        let ch = ws.ws_ypixel.to_u64() / ws.ws_row.to_u64()
+        if cw > 0 && ch > 0 {
+            app.cell_px_w = std.num.clamp<u64>(cw, 4, 64).to_u16()
+            app.cell_px_h = std.num.clamp<u64>(ch, 8, 128).to_u16()
+        }
+    }
 }
 
 /// Seeds a story page loaded from disk cache into the in-memory TTL cache.

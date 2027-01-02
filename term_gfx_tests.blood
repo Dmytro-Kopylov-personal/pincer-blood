@@ -1,0 +1,204 @@
+namespace pincer
+
+priv fn gfx_test_make_png_bytes(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let sig: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    for b in sig {
+        if out.len() < size { out.push(b) }
+    }
+    let i = out.len()
+    while i < size {
+        out.push(((i * 37 + 13) % 256).to_u8())
+        i += 1
+    }
+    out
+}
+
+priv fn gfx_test_bytes_as_str(b: std.bytes.Bytes) -> str {
+    std.bytes.Bytes.into_str_lossy(b.clone())
+}
+
+test "gfx_detect_image_mode resolves kitty, iterm2, and safe block fallbacks" {
+    let ghostty = terminal.caps_for("xterm-ghostty", "truecolor", .None, .Some("ghostty"))
+    assert gfx_detect_image_mode(ghostty, "ghostty") == .Kitty
+
+    let kitty = terminal.caps_for("xterm-kitty", "truecolor", .None, .Some("kitty"))
+    assert gfx_detect_image_mode(kitty, "kitty") == .Kitty
+
+    let wezterm = terminal.caps_for("xterm-256color", "truecolor", .None, .Some("WezTerm"))
+    assert gfx_detect_image_mode(wezterm, "WezTerm") == .Kitty
+
+    let konsole = terminal.caps_for("xterm-256color", "truecolor", .None, .Some("konsole"))
+    assert gfx_detect_image_mode(konsole, "konsole") == .Kitty
+
+    let iterm = terminal.caps_for("xterm-256color", "truecolor", .None, .Some("iTerm.app"))
+    assert gfx_detect_image_mode(iterm, "iTerm.app") == .ITerm2
+
+    let warp = terminal.caps_for("xterm-256color", "truecolor", .None, .None)
+    assert gfx_detect_image_mode(warp, "WarpTerminal") == .ITerm2
+
+    let apple = terminal.caps_for("xterm-256color", "truecolor", .None, .Some("Apple_Terminal"))
+    assert gfx_detect_image_mode(apple, "Apple_Terminal") == .Blocks
+
+    let blocked = ghostty.clone()
+    blocked.graphics_disabled = true
+    assert gfx_detect_image_mode(blocked, "ghostty") == .Blocks
+
+    let override_blocks = ghostty.clone()
+    override_blocks.image_protocol = .Blocks
+    assert gfx_detect_image_mode(override_blocks, "ghostty") == .Blocks
+
+    let tmux = ghostty.clone()
+    tmux.mux = .Tmux
+    assert gfx_detect_image_mode(tmux, "ghostty") == .Blocks
+
+    let zellij = ghostty.clone()
+    zellij.mux = .Zellij
+    assert gfx_detect_image_mode(zellij, "ghostty") == .Blocks
+
+    let screen = ghostty.clone()
+    screen.mux = .Screen
+    assert gfx_detect_image_mode(screen, "ghostty") == .Blocks
+}
+
+test "kitty transmit chunks PNG payloads into <= 4096-byte base64 chunks" {
+    let small = gfx_test_make_png_bytes(64)
+    let out_small = std.bytes.Bytes.new()
+    gfx_write_kitty_transmit_png(mut out_small, 7, small.view_of())
+    let s_small = gfx_test_bytes_as_str(out_small)
+    assert s_small.starts_with("\u{1b}_Ga=t,f=100,i=7,q=2,m=0;")
+    assert s_small.ends_with("\u{1b}\\")
+
+    // 7000 raw bytes -> 3 chunks (3072, 3072, 856) -> base64 lengths (4096, 4096, 1144)
+    let big = gfx_test_make_png_bytes(7000)
+    let out_big = std.bytes.Bytes.new()
+    gfx_write_kitty_transmit_png(mut out_big, 42, big.view_of())
+    let s_big = gfx_test_bytes_as_str(out_big)
+    assert s_big.starts_with("\u{1b}_Ga=t,f=100,i=42,q=2,m=1;")
+    assert s_big.contains("\u{1b}_Gm=1,q=2;")
+    assert s_big.contains("\u{1b}_Gm=0,q=2;")
+
+    // Verify every chunk payload is <= 4096 bytes and decodes back to `big`.
+    let reconstructed: Vec<u8> = []
+    let parts = s_big.split("\u{1b}\\")
+    let chunk_count: u64 = 0
+    for part in parts {
+        if part.is_empty() { continue }
+        let idx = part.find(";")?
+        let b64: view str = part[(idx + 1)..]
+        assert b64.len() <= 4096
+        let decoded = try std.enc.base64_decode_vec(b64, .Standard)
+        let .Ok(raw) = decoded else { assert false; return }
+        for b in raw {
+            reconstructed.push(b)
+        }
+        chunk_count += 1
+    }
+    assert chunk_count == 3
+    assert reconstructed == big
+}
+
+test "kitty frame sync caches uploads, skips idle frames, replaces on scroll, and cleans up" {
+    let app = App.new(UserConfig {}, PersistedState {})
+    let url = "https://example.org/hero.png"
+    let png = gfx_test_make_png_bytes(128)
+    app.article_images.insert(url.clone(), DecodedImage {
+        url: url.clone()
+        alt: "Hero"
+        width: 800
+        height: 400
+        pixels: []
+        png_bytes: png
+    })
+
+    let gfx = GfxState {}
+    let buf = std.bytes.Bytes.new()
+
+    // 1. First placement uploads (`a=t`) and places (`a=p`)
+    let p1: Vec<GfxPlacement> = [GfxPlacement { url: url.clone(), x: 4, y: 5, cols: 60, rows: 15 }]
+    gfx_build_frame_bytes(mut gfx, .Kitty, app, p1, mut buf)
+    let s1 = gfx_test_bytes_as_str(buf)
+    assert s1.contains("a=t,f=100,i=1,q=2,m=0;")
+    assert s1.contains("\u{1b}[6;5H\u{1b}_Ga=p,i=1,p=1,c=60,r=15,C=1,q=2\u{1b}\\")
+
+    // 2. Identical frame emits zero bytes
+    let p2: Vec<GfxPlacement> = [GfxPlacement { url: url.clone(), x: 4, y: 5, cols: 60, rows: 15 }]
+    gfx_build_frame_bytes(mut gfx, .Kitty, app, p2, mut buf)
+    assert buf.len() == 0
+
+    // 3. Scrolled placement clears placements (`d=A`) and re-places without re-uploading (`!a=t`)
+    let p3: Vec<GfxPlacement> = [GfxPlacement { url: url.clone(), x: 4, y: 2, cols: 60, rows: 15 }]
+    gfx_build_frame_bytes(mut gfx, .Kitty, app, p3, mut buf)
+    let s3 = gfx_test_bytes_as_str(buf)
+    assert s3.contains("a=d,d=A,q=2")
+    assert !s3.contains("a=t")
+    assert s3.contains("\u{1b}[3;5H\u{1b}_Ga=p,i=1,p=1,c=60,r=15,C=1,q=2\u{1b}\\")
+
+    // 4. Leaving article / opening overlay clears visible placements
+    gfx_build_frame_bytes(mut gfx, .Kitty, app, [], mut buf)
+    let s4 = gfx_test_bytes_as_str(buf)
+    assert s4.contains("a=d,d=A,q=2")
+    assert gfx.active.is_empty()
+
+    // 5. Exit cleanup deletes all stored image data (`d=a`)
+    buf.clear()
+    gfx_clear_on_exit(mut gfx, mut buf)
+    let s5 = gfx_test_bytes_as_str(buf)
+    assert s5 == "\u{1b}_Ga=d,d=a,q=2\u{1b}\\"
+    assert gfx.uploaded_ids.is_empty()
+}
+
+test "iterm2 frame sync emits OSC 1337 and flags grid redraw on change" {
+    let app = App.new(UserConfig {}, PersistedState {})
+    let url = "https://example.org/chart.png"
+    let png = gfx_test_make_png_bytes(48)
+    app.article_images.insert(url.clone(), DecodedImage {
+        url: url.clone()
+        alt: "Chart"
+        width: 640
+        height: 360
+        pixels: []
+        png_bytes: png
+    })
+
+    let gfx = GfxState {}
+    let buf = std.bytes.Bytes.new()
+    let p1: Vec<GfxPlacement> = [GfxPlacement { url: url.clone(), x: 2, y: 3, cols: 50, rows: 14 }]
+    assert !gfx_needs_iterm2_grid_redraw(gfx, .ITerm2, p1)
+    gfx_build_frame_bytes(mut gfx, .ITerm2, app, p1, mut buf)
+    let s1 = gfx_test_bytes_as_str(buf)
+    assert s1.contains("\u{1b}[4;3H\u{1b}]1337;File=inline=1;size=48;width=50;height=14;preserveAspectRatio=1:")
+    assert s1.contains("\u{07}")
+
+    // Unchanged frame needs no grid redraw and emits zero bytes
+    assert !gfx_needs_iterm2_grid_redraw(gfx, .ITerm2, p1)
+    gfx_build_frame_bytes(mut gfx, .ITerm2, app, p1, mut buf)
+    assert buf.len() == 0
+
+    // Moving or hiding triggers grid redraw to clear stale image cells
+    let p2: Vec<GfxPlacement> = [GfxPlacement { url: url.clone(), x: 2, y: 6, cols: 50, rows: 14 }]
+    assert gfx_needs_iterm2_grid_redraw(gfx, .ITerm2, p2)
+    assert gfx_needs_iterm2_grid_redraw(gfx, .ITerm2, [])
+}
+
+test "ui_image_target_cells preserves aspect ratio across retina cell dimensions" {
+    // Landscape 1024x512 in 80x22 cells at 18x36 retina pixels (2:1 image in 1:2 cells)
+    let (lc, lr) = ui_image_target_cells(1024, 512, 80, 22, 18, 36)
+    assert lc > 0 && lc <= 80
+    assert lr > 0 && lr <= 22
+    // Aspect ratio in pixels: (lc*18)/(lr*36) should be close to 2.0
+    let land_ratio = (lc * 18 * 100) / (lr * 36)
+    assert land_ratio >= 180 && land_ratio <= 220
+
+    // Portrait 512x1024 in 80x22 cells at 18x36 retina pixels
+    let (pc, pr) = ui_image_target_cells(512, 1024, 80, 22, 18, 36)
+    assert pc > 0 && pc <= 80
+    assert pr == 22
+    let port_ratio = (pc * 18 * 100) / (pr * 36)
+    assert port_ratio >= 45 && port_ratio <= 55
+
+    // Small icon 64x64 is not stretched past natural cell footprint
+    let (sc, sr) = ui_image_target_cells(64, 64, 80, 22, 8, 16)
+    assert sc == 8
+    assert sr == 4
+}

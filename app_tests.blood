@@ -775,8 +775,8 @@ test "ImageLoaded caches image clears loading and ImageFailed records error" {
     }
     assert !app.article_image_errors.contains("https://blood.dev/img2.jpg")
 
-    // Image cache is bounded at 32 entries
-    for idx in 0..35 {
+    // Image cache is bounded at 16 entries
+    for idx in 0..24 {
         let u = "https://blood.dev/cap_$idx.png"
         let _ = app.apply_msg(move Msg.ImageLoaded {
             req_id: 100 + idx
@@ -784,7 +784,7 @@ test "ImageLoaded caches image clears loading and ImageFailed records error" {
             image: DecodedImage { url: u, width: 1, height: 1, pixels: [0, 0, 0, 255] }
         })
     }
-    assert app.article_images.len() == 32
+    assert app.article_images.len() == 16
 }
 
 test "I toggles inline_images persists state and triggers fetch when re-enabled" {
@@ -1124,8 +1124,8 @@ test "idle animation bookmark keys cached article lines and bounded image errors
     assert app.article_fence_before[2] == true
     assert app.article_fence_before[4] == false
 
-    // article_image_errors is bounded at 32
-    for i in 0..45 {
+    // article_image_errors is bounded at 16
+    for i in 0..28 {
         let _ = app.apply_msg(move Msg.ImageFailed {
             req_id: i
             story_key: "lobsters:s1"
@@ -1133,7 +1133,7 @@ test "idle animation bookmark keys cached article lines and bounded image errors
             error: "404"
         })
     }
-    assert app.article_image_errors.len() == 32
+    assert app.article_image_errors.len() == 16
 }
 
 test "stale disk cache revalidates empty bg refresh clears flag and esc cancels stale views" {

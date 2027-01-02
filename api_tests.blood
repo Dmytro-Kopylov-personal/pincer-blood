@@ -571,7 +571,7 @@ test "article HTML extracts bounded images, resolves URLs, injects markers, and 
     }
 }
 
-test "bounded image fetch/decode: 4x4 PNG, alpha flatten, 400x200 resize, and invalid bytes" {
+test "bounded image fetch/decode: 4x4 PNG, alpha flatten, 1100x550 resize, and invalid bytes" {
     // 1. Tiny 4x4 RGBA PNG (pixel 0 opaque, pixel 1 fully transparent -> flattened to 0x1A1F2B)
     let small_pixels: Vec<u8> = Vec.with_capacity(4 * 4 * 4)
     for idx in 0..16 {
@@ -614,19 +614,24 @@ test "bounded image fetch/decode: 4x4 PNG, alpha flatten, 400x200 resize, and in
         assert decoded.pixels[7] == 255
     }
 
-    // 2. Oversized 400x200 PNG downscales preserving aspect ratio to 240x120
-    let big_pixels: Vec<u8> = Vec.with_capacity(400 * 200 * 4)
-    for _ in 0..(400 * 200) {
+    // 2. Oversized 1100x550 PNG downscales preserving aspect ratio to 1024x512 and pre-encodes PNG
+    let big_pixels: Vec<u8> = Vec.with_capacity(1100 * 550 * 4)
+    for _ in 0..(1100 * 550) {
         big_pixels.push(64)
         big_pixels.push(128)
         big_pixels.push(192)
         big_pixels.push(255)
     }
-    let big_png = image.png_encode(image.Image { w: 400, h: 200, pixels: big_pixels })?
+    let big_png = image.png_encode(image.Image { w: 1100, h: 550, pixels: big_pixels })?
     let resized = decode_bounded_image(big_png.view_of(), "https://cdn.example/big.png", "Big")?
-    assert resized.width == 240
-    assert resized.height == 120
-    assert resized.pixels.len() == 240 * 120 * 4
+    assert resized.width == 1024
+    assert resized.height == 512
+    assert resized.pixels.len() == 1024 * 512 * 4
+    assert resized.png_bytes.len() >= 8
+    assert resized.png_bytes[0] == 0x89
+    assert resized.png_bytes[1] == 0x50
+    assert resized.png_bytes[2] == 0x4E
+    assert resized.png_bytes[3] == 0x47
 
     // 3. Invalid image bytes fail with ApiError.Parse
     let bad_bytes = std.bytes.of_str("not a valid image file at all")

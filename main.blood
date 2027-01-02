@@ -534,6 +534,174 @@ priv fn main_on_event(
     }
 }
 
+priv fn main_is_ctrl_c(ev: terminal.Event) -> bool {
+    if ev is terminal.Event.Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_RELEASE { return false }
+        let m = mods & (terminal.MOD_SHIFT | terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META)
+        if m == terminal.MOD_CTRL && (code == 99 || code == 67 || code == 3) {
+            return true
+        }
+        return code == 3 && m == 0
+    }
+    false
+}
+
+priv fn main_run_tui(
+    mut rt: tui.Runtime<Msg>,
+    mut app: App,
+    config: tui.RunConfig,
+    wake: terminal.WakeChannel,
+    inbox: std.sync.Channel<Msg>,
+    io_sink: std.sync.Sink<Effect>,
+    bg_sink: std.sync.Sink<Effect>,
+    term_program: str,
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio } {
+    let h = tui.open_host(config)
+    if !h.is_tty() {
+        return terminal.Host.close(move h)
+    }
+    let ws = h.size()
+    if ws.ws_col > 0 && ws.ws_row > 0 {
+        app.update_cell_pixels(ws)
+        rt.resize(ws.ws_col, ws.ws_row)
+        rt.note_host_size(ws)
+    }
+    app.image_mode = gfx_detect_image_mode(rt.caps, term_program)
+
+    let gfx = GfxState {}
+    let gfx_buf = std.bytes.Bytes.with_capacity(16384)
+    let scratch: [u8; 4096] = [0; 4096]
+    let events = Vec.with_capacity<terminal.Event>(64)
+    let quit = false
+    let status = 0i32
+    let max_rx_batch: u64 = 64
+
+    while !quit && h.is_tty() {
+        // Drain prequeued or woken messages before rendering/blocking.
+        let drained: u64 = 0
+        while drained < max_rx_batch {
+            match move inbox.try_recv() {
+                .Ok(msg) => {
+                    match main_on_msg(mut app, move msg, io_sink, bg_sink) {
+                        .Quit => { quit = true; break }
+                        .Redraw => rt.mark_dirty()
+                        .None => ()
+                    }
+                    drained += 1
+                }
+                .Err(_) => break
+            }
+        }
+        if quit { break }
+        let more_rx = drained == max_rx_batch
+
+        if rt.modes.want != 0 {
+            if !h.apply(mut rt.modes) {
+                status = 1
+                break
+            }
+        }
+
+        if rt.is_dirty() {
+            let detected = gfx_detect_image_mode(rt.caps, term_program)
+            if detected != app.image_mode {
+                app.image_mode = detected
+                gfx.force_repaint = true
+            }
+            let _ = rt.render(h.now()) { mut v => main_draw(mut app, mut v) }
+            let desired = gfx_collect_desired(app, rt.view.decl, rt.laid)
+            if gfx_needs_iterm2_grid_redraw(gfx, app.image_mode, desired) {
+                terminal.redraw(mut rt.grid, mut rt.enc)
+                let _ = rt.commit()
+            }
+            if !rt.flush(mut h) {
+                status = 1
+                break
+            }
+            gfx_build_frame_bytes(mut gfx, app.image_mode, app, desired, mut gfx_buf)
+            if gfx_buf.len() > 0 && !h.write(gfx_buf.view_of()) {
+                status = 1
+                break
+            }
+        }
+
+        let deadline = rt.keys.wait_deadline(0u64)
+        rt.compact_rx()
+        let poll_dl = if more_rx { 1u64 } else { deadline }
+        let ready = rt.poll_host(mut h, wake, poll_dl, mut scratch)
+        if ready < 0 {
+            status = 1
+            break
+        }
+        if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+            app.update_cell_pixels(h.size())
+            gfx.force_repaint = true
+        }
+        let input_ready = (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0
+        let ev_now = 0u64
+        let has_now = false
+        let dl_due = if !input_ready && rt.keys.deadline != 0 {
+            if ready == 0 && !more_rx {
+                true
+            } else {
+                ev_now = h.now()
+                has_now = true
+                ev_now >= rt.keys.deadline
+            }
+        } else {
+            false
+        }
+        if input_ready || dl_due {
+            if !has_now { ev_now = h.now() }
+            events.clear()
+            rt.step_bytes([], ev_now, mut events)
+            h.sync_input_deadline(rt.keys.deadline)
+            for ev in events {
+                if rt.layout_dirty {
+                    let _ = rt.render(ev_now) { mut v => main_draw(mut app, mut v) }
+                    rt.mark_dirty()
+                }
+                let routed = rt.route_event(ev)
+                if ev is terminal.Event.Resize { .. } {
+                    app.update_cell_pixels(h.size())
+                    gfx.force_repaint = true
+                }
+                let detected = gfx_detect_image_mode(rt.caps, term_program)
+                if detected != app.image_mode {
+                    app.image_mode = detected
+                    gfx.force_repaint = true
+                    rt.mark_dirty()
+                }
+                let act = match routed {
+                    .Some(ix) => match rt.msg_at(ix) {
+                        .Some(m) => main_on_msg(mut app, move m, io_sink, bg_sink)
+                        .None => tui.Action.None
+                    }
+                    .None => main_on_event(mut app, ev, rt.rx.view_of(), io_sink, bg_sink)
+                }
+                match act {
+                    .Quit => { quit = true; break }
+                    .Redraw => rt.mark_dirty()
+                    .None => {
+                        if routed is .None && main_is_ctrl_c(ev) {
+                            quit = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    gfx_buf.clear()
+    gfx_clear_on_exit(mut gfx, mut gfx_buf)
+    if gfx_buf.len() > 0 && h.is_tty() {
+        let _ = h.write(gfx_buf.view_of())
+    }
+    let hc = terminal.Host.close(move h)
+    if hc != 0 { hc } else { status }
+}
+
 priv fn main_run_smoke(cfg: UserConfig, persisted: PersistedState) -> u8 needs { http.Client, std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("pincer-blood $PINCER_VERSION live smoke check\n")?
 
@@ -797,15 +965,16 @@ pub fn main() -> u8 {
                     }
                 }
 
-                let exit_code = tui.run(
+                let term_program = std.sys.Env.var("TERM_PROGRAM") ?? ""
+                let exit_code = main_run_tui(
                     mut rt,
                     mut app,
                     config,
                     wake,
                     inbox,
-                    { mut s, mut v => main_draw(mut s, mut v) },
-                    { mut s, move msg => main_on_msg(mut s, move msg, io_sink, bg_sink) },
-                    { mut s, ev, rx => main_on_event(mut s, ev, rx, io_sink, bg_sink) },
+                    io_sink,
+                    bg_sink,
+                    term_program,
                 )
 
                 std.sync.Channel.close(io_jobs)

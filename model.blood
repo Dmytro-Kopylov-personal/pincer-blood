@@ -337,7 +337,23 @@ pub struct ArticleImage {
     alt: str = ""
 }
 
-/// Decoded, bounded RGBA8 image ready for halfblock inline or lightbox rendering.
+/// Active terminal graphics rendering protocol for article images.
+@derive(Copy, Eq, Hash, Show)
+pub enum ImageRenderMode {
+    Blocks
+    Kitty
+    ITerm2
+}
+
+pub fn ImageRenderMode.label(m: ImageRenderMode) -> str {
+    match m {
+        .Blocks => "Halfblock"
+        .Kitty => "Kitty"
+        .ITerm2 => "iTerm2"
+    }
+}
+
+/// Decoded, bounded RGBA8 image ready for native pixel graphics or halfblock rendering.
 @derive(Eq)
 pub struct DecodedImage {
     url: str
@@ -345,6 +361,7 @@ pub struct DecodedImage {
     width: u32 = 0
     height: u32 = 0
     pixels: Vec<u8> = []
+    png_bytes: Vec<u8> = []
 }
 
 /// Extracted link for the inline link picker (`L`).

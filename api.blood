@@ -9,8 +9,8 @@ priv const API_RSS_CONCURRENCY: u64 = 6
 priv const API_ARTICLE_MAX_BYTES: u64 = 8 * 1024 * 1024
 priv const API_IMAGE_MAX_BYTES: u64 = 5 * 1024 * 1024
 priv const API_IMAGE_MAX_PIXELS: u64 = 9_437_184
-priv const API_IMAGE_MAX_WIDTH: u32 = 240
-priv const API_IMAGE_MAX_HEIGHT: u32 = 160
+priv const API_IMAGE_MAX_WIDTH: u32 = 1024
+priv const API_IMAGE_MAX_HEIGHT: u32 = 768
 priv const API_IMAGE_BG_RGB: u32 = 0x1A1F2B
 priv const API_PDF_TEXT_LIMIT: u64 = 2 * 1024 * 1024
 priv const API_PDFTOTEXT_TIMEOUT_NS: u64 = 10_000_000_000
@@ -2388,7 +2388,8 @@ priv fn api_fit_image_dims(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32)
 }
 
 /// Decodes raw image bytes under strict pixel bounds, flattens alpha onto a
-/// neutral dark charcoal backdrop, and resizes preserving aspect ratio if > 240x160.
+/// neutral dark charcoal backdrop, resizes preserving aspect ratio if > 1024x768,
+/// and pre-encodes PNG bytes once on the worker thread for native terminal graphics.
 pub fn decode_bounded_image(bytes: [u8], url: str, alt: str) -> DecodedImage fails { ApiError } {
     let caps = image.Caps { max_pixels: API_IMAGE_MAX_PIXELS }
     let decoded = image.decode(bytes, caps) catch { e => fail api_map_image_error(e) }
@@ -2404,12 +2405,17 @@ pub fn decode_bounded_image(bytes: [u8], url: str, alt: str) -> DecodedImage fai
     } else {
         flat
     }
+    let png_bytes: Vec<u8> = match try image.png.encode(final_img) {
+        .Ok(encoded) => encoded
+        .Err(_) => []
+    }
     DecodedImage {
         url: url.clone(),
         alt: sanitize_single_line(alt),
         width: final_img.w,
         height: final_img.h,
         pixels: final_img.pixels,
+        png_bytes,
     }
 }
 
