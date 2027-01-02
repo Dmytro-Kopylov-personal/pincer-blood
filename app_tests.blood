@@ -1135,3 +1135,71 @@ test "idle animation bookmark keys cached article lines and bounded image errors
     }
     assert app.article_image_errors.len() == 32
 }
+
+test "stale disk cache revalidates empty bg refresh clears flag and esc cancels stale views" {
+    let app = app_test_make_app()
+    app.enable_background_tasks()
+    app.seed_disk_stories(.Hottest, 1, app_test_stories(.Hottest), 120)
+    let fx = app.start_initial_load()
+    assert app.background_refreshing == true
+    assert fx.len() == 1
+    assert fx[0] is .BgRefreshStories { .. }
+
+    // Empty StoriesBgRefreshed clears background_refreshing
+    let _ = app.apply_msg(move Msg.StoriesBgRefreshed {
+        req_id: app.bg_refresh_req_id
+        feed: .Hottest
+        page: 1
+        stories: []
+    })
+    assert app.background_refreshing == false
+
+    // Leaving Comments via Esc clears loading_detail and rejects stale DetailPartial
+    let _ = app.handle_key(terminal.KEY_ENTER, 0)
+    let old_detail_req = app.detail_req_id
+    assert app.loading_detail == true
+    let _ = app.handle_key(terminal.KEY_ESCAPE, 0)
+    assert app.view == .List
+    assert app.loading_detail == false
+    let _ = app.apply_msg(move Msg.DetailPartial {
+        req_id: old_detail_req
+        story_key: "lobsters:s1"
+        detail: StoryDetail { title: "Late", comments: app_test_comments() }
+        elapsed_ms: 10
+    })
+    assert app.comments.is_empty()
+
+    // Leaving Article via Esc clears loading_article and ignores late ArticleLoaded
+    let _ = app.handle_key(97, 0) // 'a'
+    let old_art_req = app.article_req_id
+    assert app.loading_article == true
+    let _ = app.handle_key(terminal.KEY_ESCAPE, 0)
+    assert app.view == .List
+    assert app.loading_article == false
+    let late_fx = app.apply_msg(move Msg.ArticleLoaded {
+        req_id: old_art_req
+        story_key: "lobsters:s1"
+        article: ArticleText { title: "Late", text: "Late text", images: [ArticleImage { url: "https://example.org/x.png" }] }
+    })
+    assert late_fx.is_empty()
+    assert app.article.is_none()
+
+    // StoriesLoadedFallback with append=true stops infinite-scroll loop
+    let _ = app.handle_key(109, 0) // 'm' -> Infinite
+    let _ = app.apply_msg(move Msg.StoriesLoadedFallback {
+        req_id: app.stories_req_id
+        feed: .Hottest
+        requested_page: 2
+        resolved_page: 1
+        append: true
+        stories: app_test_stories(.Hottest)
+    })
+    assert app.page == app.prefetch_max_pages
+
+    // Prompt typing caps at 256 bytes
+    let _ = app.handle_key(47, 0) // '/'
+    for _ in 0..300 {
+        let _ = app.handle_key(97, 0) // 'a'
+    }
+    assert app.prompt_text.len() == 256
+}

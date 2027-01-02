@@ -797,3 +797,40 @@ test "api_redact_urls_in_text strips query tokens and fragments" {
     assert redacted.contains("connect failed for ")
     assert redacted.contains(" later")
 }
+
+test "fetch_hn_detail_progressive chunks wide root level into waves" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/v0/item/950.json",
+            200,
+            r#"{"id":950,"type":"story","title":"Wide","kids":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}"#,
+        )
+        for i in 1..=15 {
+            http.ClientStubCtrl.on_get(
+                "/v0/item/$i.json",
+                200,
+                "{\"id\":$i,\"type\":\"comment\",\"by\":\"u$i\",\"text\":\"c$i\"}",
+            )
+        }
+        let partials: u64 = 0
+        let cfg = ApiRuntimeConfig {
+            hn_progressive_initial_comments: 3
+            hn_progressive_step_comments: 10
+            hn_comments_fetch_concurrency: 4
+        }
+        let detail = fetch_hn_detail_progressive("950", 20, cfg, { _p =>
+            partials += 1
+        })?
+        assert partials >= 2
+        assert detail.comments.len() == 15
+    }
+}
+
+test "fetch_article does not treat external query string as self text" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/evil", 200, "<html><body><article><p>Fetched remote content that is definitely long enough to be readable in the terminal viewer.</p></article></body></html>")
+        let art = fetch_article("https://evil.example/evil?ref=lobste.rs/s/abc", "Evil", "local self text should not be used")?
+        assert art.text.contains("Fetched remote content")
+        assert !art.text.contains("local self text")
+    }
+}

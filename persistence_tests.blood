@@ -401,3 +401,18 @@ test "prune_disk_cache removes oldest files first" {
         assert remaining.len() == 1
     }
 }
+
+test "load_state_from clamps oversized recent keys" {
+    provide { std.sys.MemFs } {
+        let path = "/virtual/state/oversized.json"
+        let many: Vec<str> = []
+        for i in 0..30 {
+            many.push("hn:$i")
+        }
+        let raw = std.json.encode(PersistedState { recent_story_keys: many })
+        std.sys.Fs.make_dir_all("/virtual/state")?
+        std.sys.write_text(path, raw)?
+        let loaded = load_state_from(path)
+        assert loaded.recent_story_keys.len() == MAX_PERSISTED_RECENT_KEYS
+    }
+}

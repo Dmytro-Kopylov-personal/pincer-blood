@@ -112,6 +112,7 @@ pub struct App {
     // In-memory LRU caches (bounded Map)
     story_cache: Map<str, Vec<Story>> = Map.new()
     story_cache_ticks: Map<str, u64> = Map.new()
+    stale_story_cache_keys: Set<str> = Set.new()
     prefetched_pages: Set<str> = Set.new()
     detail_cache: Map<str, StoryDetail> = Map.new()
     article_cache: Map<str, ArticleText> = Map.new()
@@ -286,6 +287,11 @@ pub fn App.seed_disk_stories(mut app: App, feed: Feed, page: u64, stories: Vec<S
     if stories.is_empty() { return }
     let ck = app_story_cache_key(feed, page)
     app_cache_put_stories(mut app.story_cache, mut app.story_cache_ticks, ck.clone(), stories.clone())
+    if age_secs >= 60 {
+        app.stale_story_cache_keys.insert(ck.clone())
+    } else {
+        let _ = app.stale_story_cache_keys.remove(ck)
+    }
     let age_ticks = age_secs * 8
     let stamp = if app.tick_count >= age_ticks { app.tick_count - age_ticks } else { 0 }
     let effective_stamp = if age_secs < 60 {
@@ -534,6 +540,7 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
             if req_id != app.stories_req_id { return [] }
             app.loading_stories = false
             let ck = app_story_cache_key(feed, page)
+            let _ = app.stale_story_cache_keys.remove(ck)
             app_cache_put_stories(mut app.story_cache, mut app.story_cache_ticks, ck.clone(), stories.clone())
             app.story_cache_ticks.insert(move ck, app.tick_count)
             let effects: Vec<Effect> = []
@@ -581,6 +588,7 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
             if req_id != app.stories_req_id { return [] }
             app.loading_stories = false
             let ck = app_story_cache_key(feed, resolved_page)
+            let _ = app.stale_story_cache_keys.remove(ck)
             app_cache_put_stories(mut app.story_cache, mut app.story_cache_ticks, ck.clone(), stories.clone())
             app.story_cache_ticks.insert(move ck, app.tick_count)
             let effects: Vec<Effect> = []
@@ -593,20 +601,22 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
                 app.page = resolved_page
                 app.selected = 0
                 app.list_scroll = 0
+                app_apply_pending_restore(mut app)
+                app_clamp_selection(mut app)
+                app_save_current_feed_state(mut app)
+                let count = app.stories.len()
+                app_set_status(mut app, .Info, "Page $requested_page unavailable; loaded page $resolved_page ($count stories)")
+                app_maybe_trigger_preview(mut app, mut effects)
             } else {
-                app.page = resolved_page
+                app.page = app.prefetch_max_pages
+                app_set_status(mut app, .Info, "Reached end of ${feed.label()}")
             }
-            app_apply_pending_restore(mut app)
-            app_clamp_selection(mut app)
-            app_save_current_feed_state(mut app)
-            let count = app.stories.len()
-            app_set_status(mut app, .Info, "Page $requested_page unavailable; loaded page $resolved_page ($count stories)")
-            app_maybe_trigger_preview(mut app, mut effects)
             effects
         }
         .StoriesPrefetched { feed, page, stories } => {
             if stories.is_empty() { return [] }
             let ck = app_story_cache_key(feed, page)
+            let _ = app.stale_story_cache_keys.remove(ck)
             app_cache_put_stories(mut app.story_cache, mut app.story_cache_ticks, ck.clone(), stories.clone())
             app.story_cache_ticks.insert(move ck, app.tick_count)
             if app.background_tasks {
@@ -619,8 +629,14 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
             app.background_refreshing = false
             if stories.is_empty() { return [] }
             let ck = app_story_cache_key(feed, page)
+            let _ = app.stale_story_cache_keys.remove(ck)
             app_cache_put_stories(mut app.story_cache, mut app.story_cache_ticks, ck.clone(), stories.clone())
             app.story_cache_ticks.insert(move ck, app.tick_count)
+            if app.view == .List && app.list_source == .Feed && app.feed == feed && app.page == page && app.selected == 0 && app.local_filter.is_empty() {
+                app.stories = stories.clone()
+                app_save_current_feed_state(mut app)
+                app_set_status(mut app, .Info, "${feed.label()} — ${app.stories.len()} stories (p.$page)")
+            }
             if app.background_tasks {
                 return [Effect.SaveDiskStories { feed, page, stories }]
             }
@@ -640,7 +656,7 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
         }
         .DetailPartial { req_id, story_key, detail, elapsed_ms } => {
             let _ = story_key
-            if req_id != app.detail_req_id { return [] }
+            if req_id != app.detail_req_id || app.view != .Comments { return [] }
             app.comments = detail.comments
             let vis = app.visible_comment_indices()
             if app.comment_selected >= vis.len() && !vis.is_empty() {
@@ -696,6 +712,9 @@ pub fn App.apply_msg(mut app: App, move msg: Msg) -> Vec<Effect> {
             app.loading_article = false
             app.article_error = ""
             app_cache_put_article(mut app.article_cache, story_key.clone(), article.clone())
+            if app.view != .Article {
+                return []
+            }
             let wc = article.word_count
             let mins = article.read_mins
             let effects: Vec<Effect> = if app.inline_images && !article.images.is_empty() {
@@ -1102,7 +1121,7 @@ priv fn app_handle_prompt_key(mut app: App, code: u32, has_ctrl: bool, has_alt: 
         return []
     }
 
-    if !has_ctrl && !has_alt && app_is_printable_scalar(code) {
+    if !has_ctrl && !has_alt && app_is_printable_scalar(code) && app.prompt_text.len() < 256 {
         std.text.push_scalar(mut app.prompt_text, code)
         if app.prompt == .LocalFilter {
             app.local_filter = app.prompt_text.clone()
@@ -1825,6 +1844,10 @@ priv fn app_handle_comments_key(mut app: App, code: u32) -> Vec<Effect> {
 
     // Return to List view: Esc or Backspace
     if code == terminal.KEY_ESCAPE || code == terminal.KEY_BACKSPACE || code == 8 {
+        if app.loading_detail {
+            app.detail_req_id = app_alloc_req_id(mut app)
+            app.loading_detail = false
+        }
         app.view = .List
         let effects: Vec<Effect> = []
         app_maybe_trigger_preview(mut app, mut effects)
@@ -1979,6 +2002,10 @@ priv fn app_handle_article_key(mut app: App, code: u32) -> Vec<Effect> {
 
     // Return to List view: Esc or Backspace
     if code == terminal.KEY_ESCAPE || code == terminal.KEY_BACKSPACE || code == 8 {
+        if app.loading_article {
+            app.article_req_id = app_alloc_req_id(mut app)
+            app.loading_article = false
+        }
         app.view = .List
         let effects: Vec<Effect> = []
         app_maybe_trigger_preview(mut app, mut effects)
@@ -2018,6 +2045,7 @@ priv fn app_story_cache_key(feed: Feed, page: u64) -> str {
 priv fn app_is_cache_fresh(app: App, feed: Feed, page: u64) -> bool {
     let ck = app_story_cache_key(feed, page)
     if !app.story_cache.contains(ck) { return false }
+    if app.stale_story_cache_keys.contains(ck) { return false }
     let .Some(stamp) = app.story_cache_ticks.lookup(ck) else { return true }
     if app.tick_count < stamp { return true }
     (app.tick_count - stamp) < APP_FRESH_TICKS

@@ -146,3 +146,13 @@ test "html_to_plain_text emits fenced code blocks with language hint" {
     assert plain.contains("```rust\nfn main()")
     assert plain.contains("println!(\"hi\");\n}\n```")
 }
+
+test "html_to_plain_text caps deeply nested blockquotes" {
+    let html = std.text.with_capacity(26_000)
+    for _ in 0..2000 {
+        html.push("<blockquote>")
+    }
+    html.push("<p>deep</p>")
+    let plain = html_to_plain_text(html)
+    assert plain == "> > > > > > > > deep"
+}

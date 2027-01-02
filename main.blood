@@ -57,7 +57,7 @@ priv fn main_is_safe_http_url(url: str) -> bool {
     for i in 0..url.len() {
         let b = url.byte(i)
         if b < 0x21 || b >= 0x7f { return false }
-        if b == '"' || b == '<' || b == '>' || b == '`' || b == '^' || b == '|' {
+        if b == '"' || b == '<' || b == '>' || b == '`' || b == '^' || b == '|' || b == '\\' {
             return false
         }
     }
@@ -242,8 +242,9 @@ priv fn main_execute_effect(
         }
         .BgRefreshStories { req_id, feed, page, rss_feeds } => {
             let res = try main_fetch_stories_parallel(feed, page, rss_feeds, api_cfg)
-            if res is .Ok((_, _, stories)) {
-                main_send_msg(out, waker, .StoriesBgRefreshed { req_id, feed, page, stories })
+            match res {
+                .Ok((_, _, stories)) => main_send_msg(out, waker, .StoriesBgRefreshed { req_id, feed, page, stories })
+                .Err(_) => main_send_msg(out, waker, .StoriesBgRefreshed { req_id, feed, page, stories: [] })
             }
         }
         .FetchDetail { req_id, feed, short_id, story_key, preview } => {
@@ -263,6 +264,7 @@ priv fn main_execute_effect(
                             detail: partial.clone(),
                             elapsed_ms,
                         })
+                        let _ = waker.wake()
                     },
                 )
                 let end_ns = std.sys.Clock.now()
@@ -345,7 +347,6 @@ priv fn main_execute_effect(
                 save_disk_stories(dir, feed, page, stories, cached_at) catch {
                     std.sys.IoError { .. } => return
                 }
-                prune_disk_cache(dir, MAX_DISK_CACHE_FILES, MAX_DISK_CACHE_TOTAL_BYTES)
             }
         }
         .SaveDiskDetail { feed, short_id, detail } => {
@@ -353,7 +354,6 @@ priv fn main_execute_effect(
                 save_disk_detail(dir, feed, short_id, detail) catch {
                     std.sys.IoError { .. } => return
                 }
-                prune_disk_cache(dir, MAX_DISK_CACHE_FILES, MAX_DISK_CACHE_TOTAL_BYTES)
             }
         }
     }
@@ -379,15 +379,44 @@ priv fn main_dispatch_effects(
 ) {
     for eff in move effects {
         if main_is_bg_effect(eff) {
+            let kind_tag: u8 = match eff {
+                .FetchArticleImage { .. } => 1
+                .BgRefreshStories { .. } => 2
+                .FetchDetail { preview: true, .. } => 3
+                _ => 0
+            }
             let drop_img_url = match eff {
                 .FetchArticleImage { url, .. } => url.clone()
                 _ => ""
             }
-            if bg_sink.try_send(move eff).is_err() && !drop_img_url.is_empty() {
-                let _ = app.loading_images.remove(drop_img_url)
+            if bg_sink.try_send(move eff).is_err() {
+                if kind_tag == 1 && !drop_img_url.is_empty() {
+                    let _ = app.loading_images.remove(drop_img_url)
+                } else if kind_tag == 2 {
+                    app.background_refreshing = false
+                } else if kind_tag == 3 {
+                    app.preview_loading = false
+                }
             }
         } else {
-            let _ = io_sink.try_send(move eff)
+            let kind_tag: u8 = match eff {
+                .FetchStories { .. } => 1
+                .FetchDetail { preview: false, .. } => 2
+                .FetchArticle { .. } => 3
+                .SearchAlgolia { .. } => 4
+                _ => 0
+            }
+            if io_sink.try_send(move eff).is_err() {
+                if kind_tag == 1 {
+                    app.loading_stories = false
+                } else if kind_tag == 2 {
+                    app.loading_detail = false
+                } else if kind_tag == 3 {
+                    app.loading_article = false
+                } else if kind_tag == 4 {
+                    app.loading_search = false
+                }
+            }
         }
     }
 }
@@ -634,10 +663,18 @@ pub fn main() -> u8 {
             // Hydrate page 1 story cache and recent comments from disk cache.
             let cache_dir = cache_dir_path()
             if cache_dir is .Some(dir) {
+                prune_disk_cache(dir, MAX_DISK_CACHE_FILES, MAX_DISK_CACHE_TOTAL_BYTES)
+                let now_secs_i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+                let now_secs: u64 = if now_secs_i64 > 0 { now_secs_i64.to_u64() } else { 0 }
                 let warm_feeds: [Feed; 4] = [.Hottest, .Newest, .HnTop, .HnNew]
                 for wf in warm_feeds {
                     if load_disk_stories(dir, wf, 1) is .Some(saved) {
-                        app.seed_disk_stories(wf, 1, saved.stories, 120)
+                        let age_secs: u64 = if saved.cached_at_secs > 0 && now_secs >= saved.cached_at_secs {
+                            now_secs - saved.cached_at_secs
+                        } else {
+                            120
+                        }
+                        app.seed_disk_stories(wf, 1, saved.stories, age_secs)
                     }
                 }
                 for rk in persisted.recent_story_keys {
@@ -775,17 +812,20 @@ pub fn main() -> u8 {
                 std.sync.Channel.close(bg_jobs)
                 std.sync.Channel.close(inbox)
                 std.tasks.Task.cancel(move tick_task)
-                let _ = std.tasks.Task.join(move io1)
-                let _ = std.tasks.Task.join(move io2)
-                let _ = std.tasks.Task.join(move io3)
-                let _ = std.tasks.Task.join(move io4)
-                let _ = std.tasks.Task.join(move bg1)
-                let _ = std.tasks.Task.join(move bg2)
+                std.tasks.Task.cancel(move io1)
+                std.tasks.Task.cancel(move io2)
+                std.tasks.Task.cancel(move io3)
+                std.tasks.Task.cancel(move io4)
+                std.tasks.Task.cancel(move bg1)
+                std.tasks.Task.cancel(move bg2)
                 exit_code
             }
 
             if (try save_state(app.to_persisted_state())) is .Err(_) {
                 std.sys.Stdio.eprintln("pincer-blood: warning: failed to save state")
+            }
+            if cache_dir is .Some(dir) {
+                prune_disk_cache(dir, MAX_DISK_CACHE_FILES, MAX_DISK_CACHE_TOTAL_BYTES)
             }
             if status == 0 { 0 } else { 1 }
         }

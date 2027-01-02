@@ -1389,15 +1389,20 @@ pub fn fetch_hn_detail_progressive(
         frontier.push(ApiHnFrontierItem { id: root_kids[i], depth: 0 })
     }
 
+    let f_idx: u64 = 0
     let fetched: u64 = 0
-    while !frontier.is_empty() && fetched < limit {
+    while f_idx < frontier.len() && fetched < limit {
+        let want = if nodes.len() < next_emit {
+            next_emit - nodes.len()
+        } else {
+            step_emit
+        }
+        let wave_cap = std.num.min<u64>(limit - fetched, std.num.max<u64>(want, 1))
         let batch_items: Vec<ApiHnFrontierItem> = []
         let reqs: Vec<http.ClientRequest> = []
-        for i in 0..frontier.len() {
-            if fetched >= limit {
-                break
-            }
-            let item = frontier[i]
+        while f_idx < frontier.len() && fetched < limit && reqs.len() < wave_cap {
+            let item = frontier[f_idx]
+            f_idx += 1
             if item.depth > API_HN_MAX_DEPTH || seen.contains(item.id) {
                 continue
             }
@@ -1416,7 +1421,6 @@ pub fn fetch_hn_detail_progressive(
         }
 
         let results = http.Client.execute_all(reqs.view_of(), concurrency)
-        let next_frontier: Vec<ApiHnFrontierItem> = []
 
         for i in 0..results.len() {
             let meta = batch_items[i]
@@ -1438,7 +1442,7 @@ pub fn fetch_hn_detail_progressive(
 
                         if meta.depth < API_HN_MAX_DEPTH {
                             for k in 0..kids.len() {
-                                next_frontier.push(ApiHnFrontierItem {
+                                frontier.push(ApiHnFrontierItem {
                                     id: kids[k],
                                     depth: meta.depth + 1,
                                 })
@@ -1458,9 +1462,8 @@ pub fn fetch_hn_detail_progressive(
                 }
             }
         }
-        frontier = next_frontier
 
-        if !frontier.is_empty() && fetched < limit && nodes.len() >= next_emit {
+        if f_idx < frontier.len() && fetched < limit && nodes.len() >= next_emit {
             let partial_comments: Vec<Comment> = []
             let partial_visited: Set<u64> = Set.new()
             api_emit_hn_comments_dfs(nodes, root_kids, 0, mut partial_visited, mut partial_comments)
@@ -1996,11 +1999,12 @@ pub fn extract_pdf_via_pdftotext(pdf_bytes: [u8]) -> Option<str> needs { std.sys
 }
 
 priv fn api_article_from_self_text(clean_url: str, clean_fallback: str, clean_self: str) -> Option<ArticleText> {
-    if !clean_self.is_empty()
-        && (clean_url.is_empty()
-            || clean_url.contains("news.ycombinator.com/item")
-            || clean_url.contains("lobste.rs/s/"))
-    {
+    let is_self_thread = clean_url.is_empty()
+        || clean_url.starts_with("https://news.ycombinator.com/item")
+        || clean_url.starts_with("http://news.ycombinator.com/item")
+        || clean_url.starts_with("https://lobste.rs/s/")
+        || clean_url.starts_with("http://lobste.rs/s/")
+    if !clean_self.is_empty() && is_self_thread {
         let links = extract_web_urls(clean_self)
         let word_count = count_words(clean_self)
         let read_mins = estimate_read_mins(word_count)

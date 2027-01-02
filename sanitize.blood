@@ -372,9 +372,13 @@ priv fn ensure_blank_line(mut out: std.bytes.Bytes) {
     }
 }
 
+priv const SAN_MAX_QUOTE_DEPTH: u64 = 8
+priv const SAN_MAX_PLAIN_OUTPUT_BYTES: u64 = 4 * 1024 * 1024
+
 priv fn push_quote_prefix(mut out: std.bytes.Bytes, quote_depth: u64) {
+    let capped = std.num.min<u64>(quote_depth, SAN_MAX_QUOTE_DEPTH)
     let k: u64 = 0
-    while k < quote_depth {
+    while k < capped {
         out.push_str("> ")
         k += 1
     }
@@ -501,8 +505,7 @@ pub fn html_to_plain_text(raw: str) -> str {
     let link_href: str = ""
     let link_text_start: u64 = 0
 
-    while i < n {
-        // Inside a raw-text skip block (<script> or <style>): scan directly for closing tag.
+    while i < n && out.len() < SAN_MAX_PLAIN_OUTPUT_BYTES {
         if skip_depth > 0 && san_is_raw_skip_tag(skip_tag) {
             if rb[i] == '<' && i + 2 < n && rb[i + 1] == '/' && san_ascii_starts_with_ci(raw, i + 2, skip_tag) {
                 let after = i + 2 + skip_tag.len()

@@ -510,7 +510,7 @@ pub fn load_state_from(path: str) -> PersistedState needs { std.sys.Fs } {
             clean_recent.push(c)
         }
     }
-    PersistedState {
+    clamp_persisted_state(PersistedState {
         feed: decoded.feed
         page: decoded.page
         selected: decoded.selected
@@ -525,7 +525,7 @@ pub fn load_state_from(path: str) -> PersistedState needs { std.sys.Fs } {
         inline_images: decoded.inline_images
         read_keys: clean_read_keys
         bookmarks: clean_bookmarks
-    }
+    })
 }
 
 /// Load persisted state from `state_file_path()`.

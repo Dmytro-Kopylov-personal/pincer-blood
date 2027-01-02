@@ -2576,10 +2576,14 @@ priv fn ui_emit_highlighted_span(
             v.span(text[pos..n].clone(), base)
             break
         }
+        let end = std.num.min<u64>(n, found + qlen)
+        if !text.is_char_boundary(found) || !text.is_char_boundary(end) {
+            v.span(text[pos..n].clone(), base)
+            break
+        }
         if found > pos {
             v.span(text[pos..found].clone(), base)
         }
-        let end = std.num.min<u64>(n, found + qlen)
         v.span(text[found..end].clone(), hit_st)
         pos = end
     }
