@@ -21,7 +21,7 @@ test "story key domain and content badges" {
     }
     assert pdf_story.key() == "lobsters:abc123"
     assert pdf_story.domain() == "arxiv.org"
-    assert pdf_story.content_badge() == "[PDF]"
+    assert pdf_story.content_badge_with_domain(pdf_story.domain()) == "[PDF]"
 
     let vid_story = Story {
         short_id: "999"
@@ -30,7 +30,7 @@ test "story key domain and content badges" {
         feed: .HnTop
     }
     assert vid_story.key() == "hn:999"
-    assert vid_story.content_badge() == "[VID]"
+    assert vid_story.content_badge_with_domain(vid_story.domain()) == "[VID]"
 
     let ask_story = Story {
         short_id: "42"
@@ -40,7 +40,7 @@ test "story key domain and content badges" {
         description_plain: "What are you working on?"
         feed: .HnAsk
     }
-    assert ask_story.content_badge() == "[TEXT]"
+    assert ask_story.content_badge_with_domain(ask_story.domain()) == "[TEXT]"
     assert ask_story.target_url() == "https://news.ycombinator.com/item?id=42"
 }
 

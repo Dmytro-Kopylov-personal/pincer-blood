@@ -218,25 +218,49 @@ pub fn Story.target_url(s: Story) -> str {
     if !s.url.is_empty() { s.url.clone() } else { s.comments_url.clone() }
 }
 
-/// Normalized host/domain for display (strips `www.`).
-pub fn Story.domain(s: Story) -> str {
-    let raw = s.target_url()
-    if raw.is_empty() { return "" }
-    let parsed = try std.url.parse(raw)
-    match parsed {
-        .Ok(u) => {
-            if u.host.starts_with("www.") {
-                u.host[4..].clone()
-            } else {
-                u.host.clone()
+/// Fast host extractor avoiding full URL parser allocations on standard `http(s)://` URLs.
+/// Strips a leading `www.` prefix and falls back to `std.url.parse` on userinfo or IPv6 literals.
+pub fn fast_url_host(raw: str) -> str {
+    let b: [u8] = raw
+    let n = b.len
+    if n == 0 { return "" }
+    let i: u64 = 0
+    while i < n && b[i] != ':' {
+        i += 1
+    }
+    if i + 2 >= n || b[i + 1] != '/' || b[i + 2] != '/' {
+        return ""
+    }
+    let start = i + 3
+    let end = start
+    while end < n {
+        let c = b[end]
+        if c == '@' || c == '[' {
+            return match try std.url.parse(raw) {
+                .Ok(u) => if u.host.starts_with("www.") { u.host[4..].clone() } else { u.host.clone() }
+                .Err(_) => ""
             }
         }
-        .Err(_) => ""
+        if c == '/' || c == '?' || c == '#' || c == ':' {
+            break
+        }
+        end += 1
     }
+    if end <= start { return "" }
+    if end - start > 4 && b[start] == 'w' && b[start + 1] == 'w' && b[start + 2] == 'w' && b[start + 3] == '.' {
+        return raw[(start + 4)..end].clone()
+    }
+    raw[start..end].clone()
 }
 
-/// Content-type badge (`[PDF]`, `[VID]`, `[TEXT]`, or `""`).
-pub fn Story.content_badge(s: Story) -> str {
+/// Normalized host/domain for display (strips `www.`).
+pub fn Story.domain(s: Story) -> str {
+    let raw = if !s.url.is_empty() { s.url } else { s.comments_url }
+    fast_url_host(raw)
+}
+
+/// Content-type badge (`[PDF]`, `[VID]`, `[TEXT]`, or `""`) reusing a precomputed domain.
+pub fn Story.content_badge_with_domain(s: Story, dom: str) -> str {
     let u = s.url
     if u.is_empty() && !s.description_plain.is_empty() {
         return "[TEXT]"
@@ -244,7 +268,6 @@ pub fn Story.content_badge(s: Story) -> str {
     if u.ends_with(".pdf") || u.ends_with(".PDF") || u.contains(".pdf?") || u.contains("/pdf/") {
         return "[PDF]"
     }
-    let dom = s.domain()
     if dom == "youtube.com" || dom == "youtu.be" || dom == "vimeo.com" || dom == "twitch.tv" {
         return "[VID]"
     }

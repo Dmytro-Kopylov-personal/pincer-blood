@@ -383,34 +383,60 @@ pub fn App.to_persisted_state(app: App) -> PersistedState {
     }
 }
 
-pub fn App.visible_stories(app: App) -> Vec<Story> {
+/// Returns indices into the active list source (`bookmarks`, `search_stories`,
+/// or `stories`) matching `hide_read` and `local_filter`, without cloning `Story` values.
+pub fn App.visible_story_indices(app: App) -> Vec<u64> {
     let apply_hide_read = app.hide_read && app.list_source != .Bookmarks
-    let filter_lower = std.text.lower(app.local_filter.trim())
-    let out: Vec<Story> = []
+    let raw_filter = app.local_filter.trim()
+    let has_filter = !raw_filter.is_empty()
+    let filter_lower = if has_filter { std.text.lower(raw_filter) } else { "" }
+    let out: Vec<u64> = []
 
     match app.list_source {
         .Bookmarks => {
-            for s in app.bookmarks {
-                if filter_lower.is_empty() || app_story_matches_filter(s, filter_lower) {
-                    out.push(s.clone())
+            out.reserve(app.bookmarks.len())
+            for i in 0..app.bookmarks.len() {
+                if !has_filter || app_story_matches_filter(app.bookmarks[i], filter_lower) {
+                    out.push(i)
                 }
             }
         }
         .GlobalSearch => {
-            for s in app.search_stories {
+            out.reserve(app.search_stories.len())
+            for i in 0..app.search_stories.len() {
+                let s = app.search_stories[i]
                 if apply_hide_read && app.is_read(s.key()) { continue }
-                if filter_lower.is_empty() || app_story_matches_filter(s, filter_lower) {
-                    out.push(s.clone())
+                if !has_filter || app_story_matches_filter(s, filter_lower) {
+                    out.push(i)
                 }
             }
         }
         .Feed => {
-            for s in app.stories {
+            out.reserve(app.stories.len())
+            for i in 0..app.stories.len() {
+                let s = app.stories[i]
                 if apply_hide_read && app.is_read(s.key()) { continue }
-                if filter_lower.is_empty() || app_story_matches_filter(s, filter_lower) {
-                    out.push(s.clone())
+                if !has_filter || app_story_matches_filter(s, filter_lower) {
+                    out.push(i)
                 }
             }
+        }
+    }
+    out
+}
+
+pub fn App.visible_stories(app: App) -> Vec<Story> {
+    let idxs = app.visible_story_indices()
+    let out: Vec<Story> = Vec.with_capacity(idxs.len())
+    match app.list_source {
+        .Bookmarks => {
+            for i in idxs { out.push(app.bookmarks[i].clone()) }
+        }
+        .GlobalSearch => {
+            for i in idxs { out.push(app.search_stories[i].clone()) }
+        }
+        .Feed => {
+            for i in idxs { out.push(app.stories[i].clone()) }
         }
     }
     out
@@ -431,10 +457,18 @@ pub fn App.selected_story(app: App) -> Option<Story> {
 }
 
 pub fn App.visible_comment_indices(app: App) -> Vec<u64> {
-    let out: Vec<u64> = []
+    let n = app.comments.len()
+    if app.folded_comments.is_empty() {
+        let out: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n {
+            out.push(i)
+        }
+        return out
+    }
+    let out: Vec<u64> = Vec.with_capacity(n)
     let skipping = false
     let skip_depth: u64 = 0
-    for i in 0..app.comments.len() {
+    for i in 0..n {
         let c = app.comments[i]
         if skipping {
             if c.depth > skip_depth {
@@ -2698,20 +2732,66 @@ priv fn app_cache_put_image_error(mut m: Map<str, str>, move key: str, move val:
 
 // --- Pure Text / URL Helpers ---
 
+priv fn app_is_ascii(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len {
+        if b[i] >= 0x80 { return false }
+    }
+    true
+}
+
+priv fn app_ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn app_contains_ascii_icase(haystack: str, needle_lower: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle_lower
+    if nb.len == 0 { return true }
+    if nb.len > hb.len { return false }
+    let first = nb[0]
+    let limit = hb.len - nb.len + 1
+    let i: u64 = 0
+    while i < limit {
+        if app_ascii_lower_byte(hb[i]) == first {
+            let j: u64 = 1
+            let ok = true
+            while j < nb.len {
+                if app_ascii_lower_byte(hb[i + j]) != nb[j] {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
 priv fn app_contains_icase(haystack: str, needle_lower: str) -> bool {
     if needle_lower.is_empty() { return true }
+    if app_is_ascii(needle_lower) {
+        return app_contains_ascii_icase(haystack, needle_lower)
+    }
     std.text.lower(haystack).contains(needle_lower)
 }
 
 priv fn app_story_matches_filter(story: Story, filter_lower: str) -> bool {
     if app_contains_icase(story.title, filter_lower) { return true }
-    if app_contains_icase(story.domain(), filter_lower) { return true }
     if app_contains_icase(story.submitter_user, filter_lower) { return true }
+    let starts_hash = filter_lower.starts_with("#")
+    let tag_needle = if starts_hash && filter_lower.len() > 1 {
+        filter_lower[1..filter_lower.len()]
+    } else {
+        filter_lower
+    }
     for tag in story.tags {
         if app_contains_icase(tag, filter_lower) { return true }
-        let hash_tag = "#$tag"
-        if app_contains_icase(hash_tag, filter_lower) { return true }
+        if starts_hash && app_contains_icase(tag, tag_needle) { return true }
     }
+    if app_contains_icase(story.domain(), filter_lower) { return true }
     false
 }
 

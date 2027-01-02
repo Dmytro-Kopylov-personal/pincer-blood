@@ -215,52 +215,151 @@ priv fn san_ascii_starts_with_ci(s: str, at: u64, pat: str) -> bool {
     true
 }
 
-priv fn san_is_skip_tag(name: str) -> bool {
-    name == "script"
-        || name == "style"
-        || name == "noscript"
-        || name == "svg"
-        || name == "nav"
-        || name == "header"
-        || name == "footer"
+@derive(Copy, Eq)
+priv enum SanTag {
+    H1
+    H2
+    H3
+    H456
+    P
+    Br
+    Block
+    TdTh
+    Li
+    List
+    Blockquote
+    Pre
+    Code
+    A
+    Script
+    Style
+    Noscript
+    Svg
+    Nav
+    Header
+    Footer
+    Other
 }
 
-priv fn san_is_raw_skip_tag(name: str) -> bool {
-    name == "script" || name == "style"
+priv fn san_is_skip_tag_kind(t: SanTag) -> bool {
+    match t {
+        .Script | .Style | .Noscript | .Svg | .Nav | .Header | .Footer => true
+        _ => false
+    }
 }
 
-priv fn san_parse_tag_name(raw: str, start: u64, end: u64) -> (bool, str, bool) {
+priv fn san_is_raw_skip_tag_kind(t: SanTag) -> bool {
+    t == .Script || t == .Style
+}
+
+priv fn san_tag_raw_name(t: SanTag) -> str {
+    match t {
+        .Script => "script"
+        .Style => "style"
+        _ => ""
+    }
+}
+
+priv fn san_eq_ci_bytes(rb: [u8], start: u64, len: u64, pat: str) -> bool {
+    if len != pat.len() { return false }
+    let pb: [u8] = pat
+    for k in 0..len {
+        if san_to_ascii_lower(rb[start + k]) != pb[k] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn san_classify_tag(rb: [u8], start: u64, len: u64) -> SanTag {
+    if len == 0 { return .Other }
+    let c0 = san_to_ascii_lower(rb[start])
+    if len == 1 {
+        if c0 == 'p' { return .P }
+        if c0 == 'a' { return .A }
+        return .Other
+    }
+    if len == 2 {
+        let c1 = san_to_ascii_lower(rb[start + 1])
+        if c0 == 'h' {
+            if c1 == '1' { return .H1 }
+            if c1 == '2' { return .H2 }
+            if c1 == '3' { return .H3 }
+            if c1 == '4' || c1 == '5' || c1 == '6' { return .H456 }
+        }
+        if c0 == 'b' && c1 == 'r' { return .Br }
+        if c0 == 'l' && c1 == 'i' { return .Li }
+        if c0 == 'u' && c1 == 'l' { return .List }
+        if c0 == 'o' && c1 == 'l' { return .List }
+        if c0 == 't' && (c1 == 'd' || c1 == 'h' || c1 == 'r') {
+            return if c1 == 'r' { .Block } else { .TdTh }
+        }
+        if c0 == 'h' && c1 == 'r' { return .Block }
+        return .Other
+    }
+    if len == 3 {
+        if san_eq_ci_bytes(rb, start, 3, "pre") { return .Pre }
+        if san_eq_ci_bytes(rb, start, 3, "div") { return .Block }
+        if san_eq_ci_bytes(rb, start, 3, "svg") { return .Svg }
+        if san_eq_ci_bytes(rb, start, 3, "nav") { return .Nav }
+        return .Other
+    }
+    if len == 4 {
+        if san_eq_ci_bytes(rb, start, 4, "code") { return .Code }
+        return .Other
+    }
+    if len == 5 {
+        if san_eq_ci_bytes(rb, start, 5, "style") { return .Style }
+        return .Other
+    }
+    if len == 6 {
+        if san_eq_ci_bytes(rb, start, 6, "script") { return .Script }
+        if san_eq_ci_bytes(rb, start, 6, "header") { return .Header }
+        if san_eq_ci_bytes(rb, start, 6, "footer") { return .Footer }
+        return .Other
+    }
+    if len == 7 {
+        if san_eq_ci_bytes(rb, start, 7, "section") { return .Block }
+        if san_eq_ci_bytes(rb, start, 7, "article") { return .Block }
+        return .Other
+    }
+    if len == 8 && san_eq_ci_bytes(rb, start, 8, "noscript") { return .Noscript }
+    if len == 10 && san_eq_ci_bytes(rb, start, 10, "blockquote") { return .Blockquote }
+    .Other
+}
+
+priv fn san_parse_tag_kind(rb: [u8], start: u64, end: u64) -> (bool, SanTag, bool) {
     let i = start
-    while i < end && san_is_ascii_ws(raw.byte(i)) {
+    while i < end && san_is_ascii_ws(rb[i]) {
         i += 1
     }
     let is_close = false
-    if i < end && raw.byte(i) == '/' {
+    if i < end && rb[i] == '/' {
         is_close = true
         i += 1
-        while i < end && san_is_ascii_ws(raw.byte(i)) {
+        while i < end && san_is_ascii_ws(rb[i]) {
             i += 1
         }
     }
-    let name_buf = std.bytes.Bytes.with_capacity(16)
+    let name_start = i
     while i < end {
-        let b = raw.byte(i)
+        let b = rb[i]
         if san_is_ascii_alnum(b) || b == '-' || b == '_' || b == ':' {
-            name_buf.push_byte(san_to_ascii_lower(b))
             i += 1
         } else {
             break
         }
     }
+    let tag = san_classify_tag(rb, name_start, i - name_start)
     let self_closing = false
     let k = end
-    while k > start && san_is_ascii_ws(raw.byte(k - 1)) {
+    while k > start && san_is_ascii_ws(rb[k - 1]) {
         k -= 1
     }
-    if k > start && raw.byte(k - 1) == '/' {
+    if k > start && rb[k - 1] == '/' {
         self_closing = true
     }
-    (is_close, name_buf.into_str_lossy(), self_closing)
+    (is_close, tag, self_closing)
 }
 
 priv fn san_extract_href_attr(raw: str, start: u64, end: u64) -> str {
@@ -325,12 +424,12 @@ priv fn san_extract_href_attr(raw: str, start: u64, end: u64) -> str {
     ""
 }
 
-priv fn san_find_tag_end(raw: str, open_pos: u64) -> u64 {
-    let n = raw.len()
+priv fn san_find_tag_end(rb: [u8], open_pos: u64) -> u64 {
+    let n = rb.len
     let i = open_pos + 1
     let quote: u8 = 0
     while i < n {
-        let b = raw.byte(i)
+        let b = rb[i]
         if quote != 0 {
             if b == quote {
                 quote = 0
@@ -392,48 +491,69 @@ priv fn append_text_chunk(
     mut at_line_start: bool,
     mut prev_ws: bool,
 ) {
-    let decoded = decode_html_entities(chunk)
-    let n = decoded.len()
+    let decoded_buf = ""
+    let has_amp = chunk.contains("&")
+    if has_amp {
+        decoded_buf = decode_html_entities(chunk)
+    }
+    let db: [u8] = if has_amp { decoded_buf } else { chunk }
+    let n = db.len
     if in_pre > 0 {
         let i: u64 = 0
+        let run_start: u64 = 0
         while i < n {
-            let b = decoded.byte(i)
-            if b == '\r' {
-                if i + 1 < n && decoded.byte(i + 1) == '\n' {
+            let b = db[i]
+            if b == '\r' || b == '\n' {
+                if i > run_start {
+                    if at_line_start && quote_depth > 0 {
+                        push_quote_prefix(mut out, quote_depth)
+                    }
+                    out.push_bytes(db[run_start..i])
+                    at_line_start = false
+                    prev_ws = false
+                }
+                if b == '\r' && i + 1 < n && db[i + 1] == '\n' {
                     i += 1
                 }
                 out.push_byte('\n')
                 at_line_start = true
                 prev_ws = true
-            } else if b == '\n' {
-                out.push_byte('\n')
-                at_line_start = true
-                prev_ws = true
+                i += 1
+                run_start = i
             } else {
-                if at_line_start && quote_depth > 0 {
-                    push_quote_prefix(mut out, quote_depth)
-                }
-                out.push_byte(b)
-                at_line_start = false
-                prev_ws = false
+                i += 1
             }
-            i += 1
+        }
+        if n > run_start {
+            if at_line_start && quote_depth > 0 {
+                push_quote_prefix(mut out, quote_depth)
+            }
+            out.push_bytes(db[run_start..n])
+            at_line_start = false
+            prev_ws = false
         }
         return
     }
 
-    for i in 0..n {
-        let b = decoded.byte(i)
+    let i: u64 = 0
+    while i < n {
+        let b = db[i]
         if san_is_ascii_ws(b) {
             if !at_line_start && !prev_ws {
                 out.push_byte(' ')
                 prev_ws = true
             }
+            i += 1
         } else {
+            let run_start = i
+            i += 1
+            while i < n && !san_is_ascii_ws(db[i]) {
+                i += 1
+            }
             if at_line_start && quote_depth > 0 {
                 push_quote_prefix(mut out, quote_depth)
             }
-            out.push_byte(b)
+            out.push_bytes(db[run_start..i])
             at_line_start = false
             prev_ws = false
         }
@@ -495,7 +615,7 @@ pub fn html_to_plain_text(raw: str) -> str {
     let at_line_start = true
     let prev_ws = true
 
-    let skip_tag: str = ""
+    let skip_tag = SanTag.Other
     let skip_depth: u64 = 0
 
     let in_inline_code = false
@@ -506,13 +626,14 @@ pub fn html_to_plain_text(raw: str) -> str {
     let link_text_start: u64 = 0
 
     while i < n && out.len() < SAN_MAX_PLAIN_OUTPUT_BYTES {
-        if skip_depth > 0 && san_is_raw_skip_tag(skip_tag) {
-            if rb[i] == '<' && i + 2 < n && rb[i + 1] == '/' && san_ascii_starts_with_ci(raw, i + 2, skip_tag) {
-                let after = i + 2 + skip_tag.len()
+        if skip_depth > 0 && san_is_raw_skip_tag_kind(skip_tag) {
+            let raw_name = san_tag_raw_name(skip_tag)
+            if rb[i] == '<' && i + 2 < n && rb[i + 1] == '/' && san_ascii_starts_with_ci(raw, i + 2, raw_name) {
+                let after = i + 2 + raw_name.len()
                 if after < n && (rb[after] == '>' || san_is_ascii_ws(rb[after])) {
-                    let close_end = san_find_tag_end(raw, i)
+                    let close_end = san_find_tag_end(rb, i)
                     skip_depth = 0
-                    skip_tag = ""
+                    skip_tag = .Other
                     i = if close_end < n { close_end + 1 } else { n }
                     continue
                 }
@@ -533,17 +654,17 @@ pub fn html_to_plain_text(raw: str) -> str {
         }
 
         if rb[i] == '<' {
-            let tag_end = san_find_tag_end(raw, i)
-            let (is_close, tag_name, self_closing) = san_parse_tag_name(raw, i + 1, tag_end)
+            let tag_end = san_find_tag_end(rb, i)
+            let (is_close, tag_kind, self_closing) = san_parse_tag_kind(rb, i + 1, tag_end)
             let next_i = if tag_end < n { tag_end + 1 } else { n }
 
             // Handle structured skip blocks (<noscript>, <svg>, <nav>, <header>, <footer>).
             if skip_depth > 0 {
-                if tag_name == skip_tag {
+                if tag_kind == skip_tag {
                     if is_close {
                         skip_depth -= 1
                         if skip_depth == 0 {
-                            skip_tag = ""
+                            skip_tag = .Other
                         }
                     } else if !self_closing {
                         skip_depth += 1
@@ -553,8 +674,8 @@ pub fn html_to_plain_text(raw: str) -> str {
                 continue
             }
 
-            if !is_close && san_is_skip_tag(tag_name) && !self_closing {
-                skip_tag = tag_name
+            if !is_close && san_is_skip_tag_kind(tag_kind) && !self_closing {
+                skip_tag = tag_kind
                 skip_depth = 1
                 i = next_i
                 continue
@@ -562,10 +683,10 @@ pub fn html_to_plain_text(raw: str) -> str {
 
             // Inside inline <code>, ignore nested formatting tags until </code>.
             if in_inline_code {
-                if is_close && tag_name == "code" {
+                if is_close && tag_kind == .Code {
                     in_inline_code = false
                     let raw_code = code_buf.to_str() ?? ""
-                    let decoded_code = decode_html_entities(raw_code)
+                    let decoded_code = if raw_code.contains("&") { decode_html_entities(raw_code) } else { raw_code }
                     let trimmed_code = decoded_code.trim()
                     if !trimmed_code.is_empty() {
                         let has_nl = trimmed_code.contains("\n")
@@ -593,8 +714,8 @@ pub fn html_to_plain_text(raw: str) -> str {
             }
 
             if !is_close {
-                match tag_name {
-                    "h1" => {
+                match tag_kind {
+                    .H1 => {
                         ensure_blank_line(mut out)
                         if quote_depth > 0 {
                             push_quote_prefix(mut out, quote_depth)
@@ -603,7 +724,7 @@ pub fn html_to_plain_text(raw: str) -> str {
                         at_line_start = false
                         prev_ws = true
                     }
-                    "h2" => {
+                    .H2 => {
                         ensure_blank_line(mut out)
                         if quote_depth > 0 {
                             push_quote_prefix(mut out, quote_depth)
@@ -612,7 +733,7 @@ pub fn html_to_plain_text(raw: str) -> str {
                         at_line_start = false
                         prev_ws = true
                     }
-                    "h3" => {
+                    .H3 => {
                         ensure_blank_line(mut out)
                         if quote_depth > 0 {
                             push_quote_prefix(mut out, quote_depth)
@@ -621,33 +742,28 @@ pub fn html_to_plain_text(raw: str) -> str {
                         at_line_start = false
                         prev_ws = true
                     }
-                    "h4" | "h5" | "h6" => {
+                    .H456 | .P => {
                         ensure_blank_line(mut out)
                         at_line_start = true
                         prev_ws = true
                     }
-                    "p" => {
-                        ensure_blank_line(mut out)
-                        at_line_start = true
-                        prev_ws = true
-                    }
-                    "br" => {
+                    .Br => {
                         out.push_byte('\n')
                         at_line_start = true
                         prev_ws = true
                     }
-                    "div" | "tr" | "section" | "article" | "hr" => {
+                    .Block | .List => {
                         ensure_newline(mut out)
                         at_line_start = true
                         prev_ws = true
                     }
-                    "td" | "th" => {
+                    .TdTh => {
                         if !at_line_start && !prev_ws {
                             out.push_byte(' ')
                             prev_ws = true
                         }
                     }
-                    "li" => {
+                    .Li => {
                         ensure_newline(mut out)
                         if quote_depth > 0 {
                             push_quote_prefix(mut out, quote_depth)
@@ -656,18 +772,13 @@ pub fn html_to_plain_text(raw: str) -> str {
                         at_line_start = false
                         prev_ws = true
                     }
-                    "ul" | "ol" => {
-                        ensure_newline(mut out)
-                        at_line_start = true
-                        prev_ws = true
-                    }
-                    "blockquote" => {
+                    .Blockquote => {
                         ensure_blank_line(mut out)
                         quote_depth += 1
                         at_line_start = true
                         prev_ws = true
                     }
-                    "pre" => {
+                    .Pre => {
                         ensure_blank_line(mut out)
                         let lang = san_extract_class_lang(raw, i + 1, tag_end)
                         if in_pre == 0 {
@@ -682,7 +793,7 @@ pub fn html_to_plain_text(raw: str) -> str {
                         at_line_start = true
                         prev_ws = true
                     }
-                    "code" => {
+                    .Code => {
                         if in_pre == 0 && !self_closing {
                             in_inline_code = true
                             code_buf.clear()
@@ -695,7 +806,7 @@ pub fn html_to_plain_text(raw: str) -> str {
                             }
                         }
                     }
-                    "a" => {
+                    .A => {
                         if !self_closing {
                             let href = san_extract_href_attr(raw, i + 1, tag_end)
                             if href.starts_with("http://") || href.starts_with("https://") {
@@ -711,18 +822,18 @@ pub fn html_to_plain_text(raw: str) -> str {
                     _ => {}
                 }
             } else {
-                match tag_name {
-                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" => {
+                match tag_kind {
+                    .H1 | .H2 | .H3 | .H456 | .P => {
                         ensure_blank_line(mut out)
                         at_line_start = true
                         prev_ws = true
                     }
-                    "div" | "tr" | "li" | "ul" | "ol" | "section" | "article" => {
+                    .Block | .Li | .List => {
                         ensure_newline(mut out)
                         at_line_start = true
                         prev_ws = true
                     }
-                    "blockquote" => {
+                    .Blockquote => {
                         if quote_depth > 0 {
                             quote_depth -= 1
                         }
@@ -730,7 +841,7 @@ pub fn html_to_plain_text(raw: str) -> str {
                         at_line_start = true
                         prev_ws = true
                     }
-                    "pre" => {
+                    .Pre => {
                         if in_pre > 0 {
                             in_pre -= 1
                             if in_pre == 0 && pre_fence_opened {
@@ -743,7 +854,7 @@ pub fn html_to_plain_text(raw: str) -> str {
                         at_line_start = true
                         prev_ws = true
                     }
-                    "a" => {
+                    .A => {
                         if in_link && !link_href.is_empty() {
                             let label_raw = if link_text_start <= out.len() {
                                 out.to_str_range(link_text_start, out.len()) ?? ""
@@ -808,7 +919,11 @@ pub fn html_to_plain_text(raw: str) -> str {
 
     let plain = out.into_str_lossy()
     let normalized = normalize_blank_lines(plain)
-    sanitize_multiline(normalized)
+    if terminal.has_term_hazard(normalized) {
+        sanitize_multiline(normalized)
+    } else {
+        normalized
+    }
 }
 
 priv fn san_is_url_stop(b: u8) -> bool {
