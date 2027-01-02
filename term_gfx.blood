@@ -5,6 +5,8 @@ pub const GFX_TAG_LIGHTBOX: u32 = 2000
 
 priv const GFX_KITTY_RAW_CHUNK: u64 = 3072
 priv const GFX_MAX_UPLOADED_IMAGES: u64 = 24
+priv const GFX_SIXEL_MAX_W: u64 = 1024
+priv const GFX_SIXEL_MAX_H: u64 = 768
 
 @derive(Eq)
 pub struct GfxPlacement {
@@ -22,9 +24,13 @@ pub struct GfxState {
     next_id: u32 = 1
     last_mode: ImageRenderMode = .Blocks
     force_repaint: bool = false
+    probed_kitty: bool = false
+    probed_iterm2: bool = false
+    probed_sixel: bool = false
+    tmux_passthrough: bool = false
 }
 
-/// Detects the best native terminal pixel graphics protocol for the current terminal.
+/// Detects the best native terminal pixel graphics protocol from static caps and `TERM_PROGRAM`.
 pub fn gfx_detect_image_mode(caps: terminal.Caps, term_program: str) -> ImageRenderMode {
     if caps.graphics_disabled || caps.in_screen || caps.mux is .Screen | .Zellij | .Tmux {
         return .Blocks
@@ -42,10 +48,190 @@ pub fn gfx_detect_image_mode(caps: terminal.Caps, term_program: str) -> ImageRen
         return .ITerm2
     }
     let tp = std.text.lower(term_program.trim())
+    if tp == "cmux" || tp == "rio" || tp == "ghostty" || tp == "kitty" || tp == "wezterm" || tp == "konsole" {
+        return .Kitty
+    }
     if tp == "iterm.app" || tp == "warpterminal" || tp == "tabby" || tp == "hyper" {
         return .ITerm2
     }
     .Blocks
+}
+
+@derive(Copy)
+pub struct GfxEnvHints {
+    kitty: bool = false
+    iterm: bool = false
+}
+
+/// Resolves the active image protocol honoring explicit overrides, active probe replies
+/// (including tmux passthrough when supported), env hints, and static caps.
+pub fn gfx_resolve_image_mode(
+    caps: terminal.Caps,
+    term_program: str,
+    hints: GfxEnvHints,
+    forced: Option<ImageRenderMode>,
+    gfx: GfxState,
+) -> ImageRenderMode {
+    if forced is .Some(m) {
+        return m
+    }
+    if caps.graphics_disabled || caps.in_screen || caps.mux is .Screen | .Zellij {
+        return .Blocks
+    }
+    if caps.image_protocol is .Blocks {
+        return .Blocks
+    }
+    if gfx.probed_kitty {
+        return .Kitty
+    }
+    if gfx.probed_iterm2 {
+        return .ITerm2
+    }
+    if gfx.probed_sixel {
+        return .Sixel
+    }
+    if caps.mux is .Tmux {
+        return .Blocks
+    }
+    let static_mode = gfx_detect_image_mode(caps, term_program)
+    if static_mode != .Blocks {
+        return static_mode
+    }
+    if hints.kitty {
+        return .Kitty
+    }
+    if hints.iterm {
+        return .ITerm2
+    }
+    if caps.sixel || caps.resolve_image_protocol() is .Sixel {
+        return .Sixel
+    }
+    .Blocks
+}
+
+/// Writes `seq` directly, or wrapped in tmux DCS passthrough (`ESC P tmux; ... ESC \`)
+/// with interior ESC bytes doubled.
+fn gfx_push_sequence(mut out: std.bytes.Bytes, seq: [u8], tmux_passthrough: bool) {
+    if seq.len() == 0 { return }
+    if !tmux_passthrough {
+        out.push_bytes(seq)
+        return
+    }
+    out.push_str("\u{1b}Ptmux;")
+    for b in seq {
+        if b == 0x1b {
+            out.push_byte(0x1b)
+            out.push_byte(0x1b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_str("\u{1b}\\")
+}
+
+/// Emits active graphics capability probes (Kitty APC, iTerm2 OSC 1337, Sixel XTSMGRAPHICS).
+pub fn gfx_write_capability_probes(caps: terminal.Caps, mut out: std.bytes.Bytes) {
+    out.clear()
+    if caps.graphics_disabled || caps.in_screen || caps.mux is .Screen | .Zellij || caps.image_protocol is .Blocks {
+        return
+    }
+    let tmux = caps.mux is .Tmux
+    gfx_push_sequence(mut out, b"\x1b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\", tmux)
+    gfx_push_sequence(mut out, b"\x1b]1337;Capabilities\x1b\\", tmux)
+    gfx_push_sequence(mut out, b"\x1b[?2;1;0S", tmux)
+}
+
+priv fn gfx_bytes_starts_with(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if data[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn gfx_bytes_ends_with(data: [u8], suffix: [u8]) -> bool {
+    if data.len() < suffix.len() { return false }
+    let off = data.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if data[off + i] != suffix[i] { return false }
+    }
+    true
+}
+
+priv fn gfx_bytes_contains(data: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if data.len() < needle.len() { return false }
+    let limit = data.len() - needle.len() + 1
+    for i in 0..limit {
+        let matched = for j in 0..needle.len() {
+            if data[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+/// Inspects a decoded terminal reply frame (`Event.Unknown`) and updates probe flags on `gfx`
+/// and `caps`. Returns `true` if any graphics capability changed.
+pub fn gfx_handle_probe_reply(mut gfx: GfxState, mut caps: terminal.Caps, frame: [u8]) -> bool {
+    let changed = false
+    let _ = caps.apply_reply_raw(frame)
+
+    if gfx_bytes_starts_with(frame, b"\x1b_G") && gfx_bytes_ends_with(frame, b"\x1b\\") {
+        if gfx_bytes_contains(frame, b"i=31337") && gfx_bytes_contains(frame, b";OK") {
+            if !gfx.probed_kitty {
+                gfx.probed_kitty = true
+                if caps.mux is .Tmux {
+                    gfx.tmux_passthrough = true
+                }
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    if gfx_bytes_starts_with(frame, b"\x1b]1337;Capabilities=") {
+        let end = frame.len()
+        if end >= 1 && frame[end - 1] == 0x07 {
+            end -= 1
+        } else if end >= 2 && frame[end - 2] == 0x1b && frame[end - 1] == '\\' {
+            end -= 2
+        }
+        let start = b"\x1b]1337;Capabilities=".len()
+        if end > start {
+            let payload: [u8] = frame[start..end]
+            for b in payload {
+                if b == 'F' {
+                    if !gfx.probed_iterm2 {
+                        gfx.probed_iterm2 = true
+                        if caps.mux is .Tmux {
+                            gfx.tmux_passthrough = true
+                        }
+                        changed = true
+                    }
+                    break
+                }
+            }
+        }
+        return changed
+    }
+
+    if gfx_bytes_starts_with(frame, b"\x1b[?2;0;") && frame.len() > 7 && frame[frame.len() - 1] == 'S' {
+        if !gfx.probed_sixel {
+            gfx.probed_sixel = true
+            if caps.mux is .Tmux {
+                gfx.tmux_passthrough = true
+            }
+            changed = true
+        }
+        return changed
+    }
+
+    changed
 }
 
 /// Appends standard base64 of `raw` directly into `out`.
@@ -60,57 +246,272 @@ priv fn gfx_push_base64(mut out: std.bytes.Bytes, raw: [u8]) {
 }
 
 /// Clears visible Kitty placements while keeping uploaded image IDs cached in terminal RAM.
-fn gfx_write_kitty_clear_placements(mut out: std.bytes.Bytes) {
-    out.push_str("\u{1b}_Ga=d,d=A,q=2\u{1b}\\")
+fn gfx_write_kitty_clear_placements(mut out: std.bytes.Bytes, tmux_passthrough: bool = false) {
+    gfx_push_sequence(mut out, b"\x1b_Ga=d,d=A,q=2\x1b\\", tmux_passthrough)
 }
 
 /// Deletes all Kitty placements and frees all stored image data.
-fn gfx_write_kitty_delete_all(mut out: std.bytes.Bytes) {
-    out.push_str("\u{1b}_Ga=d,d=a,q=2\u{1b}\\")
+fn gfx_write_kitty_delete_all(mut out: std.bytes.Bytes, tmux_passthrough: bool = false) {
+    gfx_push_sequence(mut out, b"\x1b_Ga=d,d=a,q=2\x1b\\", tmux_passthrough)
 }
 
 /// Deletes a single stored Kitty image ID (and any placements using it).
-fn gfx_write_kitty_delete_id(mut out: std.bytes.Bytes, id: u32) {
-    out.push_str("\u{1b}_Ga=d,d=i,i=$id,q=2\u{1b}\\")
+fn gfx_write_kitty_delete_id(mut out: std.bytes.Bytes, id: u32, tmux_passthrough: bool = false) {
+    let seq = std.bytes.Bytes.with_capacity(32)
+    seq.push_str("\u{1b}_Ga=d,d=i,i=$id,q=2\u{1b}\\")
+    gfx_push_sequence(mut out, seq.view_of(), tmux_passthrough)
 }
 
 /// Transmits PNG bytes to a Kitty-compatible terminal using 3072-byte raw (4096-byte base64) chunks.
-fn gfx_write_kitty_transmit_png(mut out: std.bytes.Bytes, id: u32, png: [u8]) {
+fn gfx_write_kitty_transmit_png(mut out: std.bytes.Bytes, id: u32, png: [u8], tmux_passthrough: bool = false) {
     let total = png.len()
     if total == 0 { return }
+    let chunk_buf = std.bytes.Bytes.with_capacity(4160)
     let pos: u64 = 0
     let first = true
     while pos < total {
         let end = std.num.min<u64>(pos + GFX_KITTY_RAW_CHUNK, total)
         let more: u8 = if end < total { 1 } else { 0 }
+        chunk_buf.clear()
         if first {
-            out.push_str("\u{1b}_Ga=t,f=100,i=$id,q=2,m=$more;")
+            chunk_buf.push_str("\u{1b}_Ga=t,f=100,i=$id,q=2,m=$more;")
             first = false
         } else {
-            out.push_str("\u{1b}_Gm=$more,q=2;")
+            chunk_buf.push_str("\u{1b}_Gm=$more,q=2;")
         }
-        gfx_push_base64(mut out, png[pos..end])
-        out.push_str("\u{1b}\\")
+        gfx_push_base64(mut chunk_buf, png[pos..end])
+        chunk_buf.push_str("\u{1b}\\")
+        gfx_push_sequence(mut out, chunk_buf.view_of(), tmux_passthrough)
         pos = end
     }
 }
 
 /// Places an already-uploaded Kitty image at 0-based grid coordinates `(x, y)` sized `(cols, rows)`.
-fn gfx_write_kitty_place(mut out: std.bytes.Bytes, id: u32, placement_id: u32, x: u16, y: u16, cols: u16, rows: u16) {
+fn gfx_write_kitty_place(
+    mut out: std.bytes.Bytes,
+    id: u32,
+    placement_id: u32,
+    x: u16,
+    y: u16,
+    cols: u16,
+    rows: u16,
+    tmux_passthrough: bool = false,
+) {
     let row = y.to_u64() + 1
     let col = x.to_u64() + 1
-    out.push_str("\u{1b}[$row;${col}H\u{1b}_Ga=p,i=$id,p=$placement_id,c=$cols,r=$rows,C=1,q=2\u{1b}\\")
+    out.push_str("\u{1b}[$row;${col}H")
+    let seq = std.bytes.Bytes.with_capacity(64)
+    seq.push_str("\u{1b}_Ga=p,i=$id,p=$placement_id,c=$cols,r=$rows,C=1,q=2\u{1b}\\")
+    gfx_push_sequence(mut out, seq.view_of(), tmux_passthrough)
 }
 
 /// Emits an inline iTerm2 OSC 1337 PNG image at 0-based grid coordinates `(x, y)`.
-fn gfx_write_iterm2_image(mut out: std.bytes.Bytes, x: u16, y: u16, cols: u16, rows: u16, png: [u8]) {
+fn gfx_write_iterm2_image(
+    mut out: std.bytes.Bytes,
+    x: u16,
+    y: u16,
+    cols: u16,
+    rows: u16,
+    png: [u8],
+    tmux_passthrough: bool = false,
+) {
     if png.len() == 0 { return }
     let row = y.to_u64() + 1
     let col = x.to_u64() + 1
     let size = png.len()
-    out.push_str("\u{1b}[$row;${col}H\u{1b}]1337;File=inline=1;size=$size;width=$cols;height=$rows;preserveAspectRatio=1:")
-    gfx_push_base64(mut out, png)
-    out.push_str("\u{07}")
+    out.push_str("\u{1b}[$row;${col}H")
+    let seq = std.bytes.Bytes.with_capacity(std.enc.base64_encoded_len(size, .Standard) + 128)
+    seq.push_str("\u{1b}]1337;File=inline=1;size=$size;width=$cols;height=$rows;preserveAspectRatio=1:")
+    gfx_push_base64(mut seq, png)
+    seq.push_str("\u{07}")
+    gfx_push_sequence(mut out, seq.view_of(), tmux_passthrough)
+}
+
+priv fn gfx_sixel_target_pixels(
+    img_w: u64,
+    img_h: u64,
+    cols: u16,
+    rows: u16,
+    cell_px_w: u16,
+    cell_px_h: u16,
+) -> (u64, u64) {
+    let cw = std.num.max<u64>(cell_px_w.to_u64(), 1)
+    let ch = std.num.max<u64>(cell_px_h.to_u64(), 1)
+    let max_w = std.num.min<u64>(cols.to_u64() * cw, GFX_SIXEL_MAX_W)
+    let max_h = std.num.min<u64>(rows.to_u64() * ch, GFX_SIXEL_MAX_H)
+    if img_w <= max_w && img_h <= max_h {
+        return (std.num.max<u64>(img_w, 1), std.num.max<u64>(img_h, 1))
+    }
+    if img_w * max_h >= img_h * max_w {
+        let tw = max_w
+        let th = std.num.clamp<u64>((img_h * max_w + img_w / 2) / img_w, 1, max_h)
+        (tw, th)
+    } else {
+        let th = max_h
+        let tw = std.num.clamp<u64>((img_w * max_h + img_h / 2) / img_h, 1, max_w)
+        (tw, th)
+    }
+}
+
+priv fn gfx_sixel_push_run(mut out: std.bytes.Bytes, ch: u8, run_len: u64) {
+    if run_len == 0 { return }
+    if run_len >= 4 {
+        out.push_str("!$run_len")
+        out.push_byte(ch)
+    } else {
+        for _ in 0..run_len {
+            out.push_byte(ch)
+        }
+    }
+}
+
+/// Emits a pure-Blood Sixel image using a 6x6x6 RGB cube palette and RLE band encoding.
+fn gfx_write_sixel_image(
+    mut out: std.bytes.Bytes,
+    x: u16,
+    y: u16,
+    cols: u16,
+    rows: u16,
+    cell_px_w: u16,
+    cell_px_h: u16,
+    img: DecodedImage,
+    tmux_passthrough: bool = false,
+) {
+    let sw = img.width.to_u64()
+    let sh = img.height.to_u64()
+    if sw == 0 || sh == 0 || img.pixels.is_empty() || cols == 0 || rows == 0 {
+        return
+    }
+    if img.pixels.len() < sw * sh * 4 {
+        return
+    }
+    let (tw, th) = gfx_sixel_target_pixels(sw, sh, cols, rows, cell_px_w, cell_px_h)
+    let indices: Vec<u8> = Vec.with_capacity(tw * th)
+    let used: [bool; 216] = [false; 216]
+    let px: [u8] = img.pixels.view_of()
+
+    for ty in 0..th {
+        let sy = (ty * sh) / th
+        let row_base = sy * sw * 4
+        for tx in 0..tw {
+            let sx = (tx * sw) / tw
+            let off = row_base + sx * 4
+            let r = px[off].to_u64()
+            let g = px[off + 1].to_u64()
+            let b = px[off + 2].to_u64()
+            let ri = (r * 5 + 127) / 255
+            let gi = (g * 5 + 127) / 255
+            let bi = (b * 5 + 127) / 255
+            let ci = ri * 36 + gi * 6 + bi
+            used[ci] = true
+            indices.push(ci.to_u8())
+        }
+    }
+
+    let row = y.to_u64() + 1
+    let col = x.to_u64() + 1
+    out.push_str("\u{1b}[$row;${col}H")
+
+    let sixel = std.bytes.Bytes.with_capacity(4096)
+    sixel.push_str("\u{1b}P0;1q\"1;1;$tw;$th")
+
+    for ci in 0..216 {
+        if used[ci] {
+            let ri = ci / 36
+            let rem = ci % 36
+            let gi = rem / 6
+            let bi = rem % 6
+            let rp = ri * 20
+            let gp = gi * 20
+            let bp = bi * 20
+            sixel.push_str("#$ci;2;$rp;$gp;$bp")
+        }
+    }
+
+    let band_used: [bool; 216] = [false; 216]
+    let band_colors: Vec<u8> = Vec.with_capacity(64)
+    let by: u64 = 0
+    while by < th {
+        let band_h = std.num.min<u64>(6, th - by)
+        band_colors.clear()
+        for dy in 0..band_h {
+            let base = (by + dy) * tw
+            for tx in 0..tw {
+                let ci = indices[base + tx].to_u64()
+                if !band_used[ci] {
+                    band_used[ci] = true
+                    band_colors.push(ci.to_u8())
+                }
+            }
+        }
+
+        let first_color = true
+        for ci_u8 in band_colors {
+            let ci = ci_u8.to_u64()
+            band_used[ci] = false
+            if !first_color {
+                sixel.push_byte('$')
+            }
+            first_color = false
+            sixel.push_str("#$ci")
+
+            // Trim trailing zero-mask columns (ch == 63) to reduce wire output.
+            let last_col = tw
+            while last_col > 0 {
+                let tx = last_col - 1
+                let any = for dy in 0..band_h {
+                    if indices[(by + dy) * tw + tx] == ci_u8 {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if any { break }
+                last_col -= 1
+            }
+
+            let cur_ch: u8 = 0
+            let run_len: u64 = 0
+            for tx in 0..last_col {
+                let mask: u8 = 0
+                for dy in 0..band_h {
+                    if indices[(by + dy) * tw + tx] == ci_u8 {
+                        mask = mask | (1u8 << dy.to_u8())
+                    }
+                }
+                let ch: u8 = 63 + mask
+                if run_len == 0 {
+                    cur_ch = ch
+                    run_len = 1
+                } else if ch == cur_ch {
+                    run_len += 1
+                } else {
+                    gfx_sixel_push_run(mut sixel, cur_ch, run_len)
+                    cur_ch = ch
+                    run_len = 1
+                }
+            }
+            if run_len > 0 {
+                gfx_sixel_push_run(mut sixel, cur_ch, run_len)
+            }
+        }
+
+        by += 6
+        if by < th {
+            sixel.push_byte('-')
+        }
+    }
+
+    sixel.push_str("\u{1b}\\")
+    gfx_push_sequence(mut out, sixel.view_of(), tmux_passthrough)
+}
+
+priv fn gfx_decoded_ready(mode: ImageRenderMode, dec: DecodedImage) -> bool {
+    if mode == .Sixel {
+        !dec.pixels.is_empty() && dec.width > 0 && dec.height > 0
+    } else {
+        !dec.png_bytes.is_empty()
+    }
 }
 
 /// Collects desired visible native-image placements from the laid-out frame.
@@ -121,7 +522,7 @@ pub fn gfx_collect_desired(app: App, d: tui.engine.Decl, l: tui.engine.Laid) -> 
     if app.overlay == .ImageLightbox {
         if app.current_lightbox_image() is .Some(meta) {
             if app.article_images.get_view(meta.url) is .Some(dec) {
-                if !dec.png_bytes.is_empty() {
+                if gfx_decoded_ready(app.image_mode, dec) {
                     if tui.canvas_area_by_tag(d, l, GFX_TAG_LIGHTBOX) is .Some(area) {
                         if area.w > 0 && area.h > 0 {
                             return [GfxPlacement {
@@ -146,7 +547,7 @@ pub fn gfx_collect_desired(app: App, d: tui.engine.Decl, l: tui.engine.Laid) -> 
                     if area.w > 0 && area.h > 0 {
                         let url = art.images[i].url
                         if app.article_images.get_view(url) is .Some(dec) {
-                            if !dec.png_bytes.is_empty() {
+                            if gfx_decoded_ready(app.image_mode, dec) {
                                 out.push(GfxPlacement {
                                     url: url.clone(),
                                     x: area.x,
@@ -165,9 +566,12 @@ pub fn gfx_collect_desired(app: App, d: tui.engine.Decl, l: tui.engine.Laid) -> 
     []
 }
 
-/// Whether the text grid must be force-redrawn before flushing to erase stale iTerm2 inline images.
-pub fn gfx_needs_iterm2_grid_redraw(gfx: GfxState, mode: ImageRenderMode, desired: Vec<GfxPlacement>) -> bool {
-    gfx.last_mode == .ITerm2 && !gfx.active.is_empty() && (gfx.force_repaint || mode != .ITerm2 || gfx.active != desired)
+/// Whether the text grid must be force-redrawn before flushing to erase stale cell-based
+/// inline images (iTerm2 OSC 1337 or Sixel).
+pub fn gfx_needs_cell_grid_redraw(gfx: GfxState, mode: ImageRenderMode, desired: Vec<GfxPlacement>) -> bool {
+    (gfx.last_mode == .ITerm2 || gfx.last_mode == .Sixel)
+        && !gfx.active.is_empty()
+        && (gfx.force_repaint || mode != gfx.last_mode || gfx.active != desired)
 }
 
 priv fn gfx_alloc_kitty_id(mut gfx: GfxState) -> u32 {
@@ -184,7 +588,7 @@ priv fn gfx_evict_oldest_kitty(mut gfx: GfxState, mut out: std.bytes.Bytes) {
     let drop_n = n - GFX_MAX_UPLOADED_IMAGES + 1
     for i in 0..drop_n {
         if gfx.uploaded_ids.remove(gfx.uploaded_order[i]) is .Some(old_id) {
-            gfx_write_kitty_delete_id(mut out, old_id)
+            gfx_write_kitty_delete_id(mut out, old_id, gfx.tmux_passthrough)
         }
     }
     let kept: Vec<str> = Vec.with_capacity(n - drop_n + 1)
@@ -209,7 +613,7 @@ pub fn gfx_build_frame_bytes(
         return
     }
     if leaving_kitty {
-        gfx_write_kitty_delete_all(mut out)
+        gfx_write_kitty_delete_all(mut out, gfx.tmux_passthrough)
         gfx.uploaded_ids.clear()
         gfx.uploaded_order.clear()
         gfx.active.clear()
@@ -225,9 +629,9 @@ pub fn gfx_build_frame_bytes(
         gfx.force_repaint = false
         return
     }
-    if mode == .ITerm2 && desired.is_empty() {
+    if (mode == .ITerm2 || mode == .Sixel) && desired.is_empty() {
         gfx.active.clear()
-        gfx.last_mode = .ITerm2
+        gfx.last_mode = mode
         gfx.force_repaint = false
         return
     }
@@ -244,7 +648,7 @@ pub fn gfx_build_frame_bytes(
     out.push_str("\u{1b}[?2026h\u{1b}7\u{1b}[?25l")
     if mode == .Kitty {
         if need_clear {
-            gfx_write_kitty_clear_placements(mut out)
+            gfx_write_kitty_clear_placements(mut out, gfx.tmux_passthrough)
         }
         for idx in 0..desired.len() {
             let p = desired[idx]
@@ -255,7 +659,7 @@ pub fn gfx_build_frame_bytes(
                         if !dec.png_bytes.is_empty() {
                             gfx_evict_oldest_kitty(mut gfx, mut out)
                             let new_id = gfx_alloc_kitty_id(mut gfx)
-                            gfx_write_kitty_transmit_png(mut out, new_id, dec.png_bytes.view_of())
+                            gfx_write_kitty_transmit_png(mut out, new_id, dec.png_bytes.view_of(), gfx.tmux_passthrough)
                             gfx.uploaded_ids.insert(p.url.clone(), new_id)
                             gfx.uploaded_order.push(p.url.clone())
                             new_id
@@ -268,14 +672,22 @@ pub fn gfx_build_frame_bytes(
                 }
             }
             if img_id > 0 {
-                gfx_write_kitty_place(mut out, img_id, (idx + 1).to_u32(), p.x, p.y, p.cols, p.rows)
+                gfx_write_kitty_place(mut out, img_id, (idx + 1).to_u32(), p.x, p.y, p.cols, p.rows, gfx.tmux_passthrough)
             }
         }
     } else if mode == .ITerm2 {
         for p in desired {
             if app.article_images.get_view(p.url) is .Some(dec) {
                 if !dec.png_bytes.is_empty() {
-                    gfx_write_iterm2_image(mut out, p.x, p.y, p.cols, p.rows, dec.png_bytes.view_of())
+                    gfx_write_iterm2_image(mut out, p.x, p.y, p.cols, p.rows, dec.png_bytes.view_of(), gfx.tmux_passthrough)
+                }
+            }
+        }
+    } else if mode == .Sixel {
+        for p in desired {
+            if app.article_images.get_view(p.url) is .Some(dec) {
+                if !dec.pixels.is_empty() && dec.width > 0 && dec.height > 0 {
+                    gfx_write_sixel_image(mut out, p.x, p.y, p.cols, p.rows, app.cell_px_w, app.cell_px_h, dec, gfx.tmux_passthrough)
                 }
             }
         }
@@ -290,7 +702,7 @@ pub fn gfx_build_frame_bytes(
 /// Emits cleanup escape sequences on application exit so no images linger in the terminal.
 pub fn gfx_clear_on_exit(mut gfx: GfxState, mut out: std.bytes.Bytes) {
     if gfx.last_mode == .Kitty || !gfx.uploaded_ids.is_empty() {
-        gfx_write_kitty_delete_all(mut out)
+        gfx_write_kitty_delete_all(mut out, gfx.tmux_passthrough)
     }
     gfx.active.clear()
     gfx.uploaded_ids.clear()

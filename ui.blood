@@ -2094,7 +2094,13 @@ priv fn ui_draw_lightbox_overlay(app: App, p: Palette, vw: u16, vh: u16, mut v: 
 // --- Inline Article Image Block & Truecolor Halfblock Renderer ---
 
 priv fn ui_use_native_image(app: App, decoded: DecodedImage) -> bool {
-    app.image_mode != .Blocks && app.theme != .Ansi && !app.high_contrast && !decoded.png_bytes.is_empty()
+    if app.image_mode == .Blocks || app.theme == .Ansi || app.high_contrast {
+        return false
+    }
+    if app.image_mode == .Sixel {
+        return !decoded.pixels.is_empty() && decoded.width > 0 && decoded.height > 0
+    }
+    !decoded.png_bytes.is_empty()
 }
 
 /// Computes aspect-preserving `(target_cols, target_rows)` in terminal cells

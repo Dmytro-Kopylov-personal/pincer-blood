@@ -343,6 +343,7 @@ pub enum ImageRenderMode {
     Blocks
     Kitty
     ITerm2
+    Sixel
 }
 
 pub fn ImageRenderMode.label(m: ImageRenderMode) -> str {
@@ -350,6 +351,17 @@ pub fn ImageRenderMode.label(m: ImageRenderMode) -> str {
         .Blocks => "Halfblock"
         .Kitty => "Kitty"
         .ITerm2 => "iTerm2"
+        .Sixel => "Sixel"
+    }
+}
+
+pub fn ImageRenderMode.from_name(s: str) -> Option<ImageRenderMode> {
+    match std.text.lower(s.trim()) {
+        "kitty" => .Some(.Kitty)
+        "iterm2" | "iterm" => .Some(.ITerm2)
+        "sixel" => .Some(.Sixel)
+        "blocks" | "halfblock" | "halfblocks" => .Some(.Blocks)
+        _ => .None
     }
 }
 

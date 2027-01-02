@@ -10,6 +10,8 @@ priv struct CliOptions {
     theme: Option<ThemeId> = .None
     feed: Option<Feed> = .None
     keymap: Option<KeymapPreset> = .None
+    image_mode: Option<ImageRenderMode> = .None
+    image_mode_explicit: bool = false
     high_contrast: bool = false
 }
 
@@ -41,6 +43,16 @@ priv fn main_parse_cli(args: Vec<str>) -> CliOptions {
             if KeymapPreset.from_name(args[i]) is .Some(km) {
                 opts.keymap = .Some(km)
             }
+        } else if arg == "--images" && i + 1 < args.len() {
+            i += 1
+            let raw = std.text.lower(args[i].trim())
+            if raw == "auto" {
+                opts.image_mode = .None
+                opts.image_mode_explicit = true
+            } else if ImageRenderMode.from_name(raw) is .Some(m) {
+                opts.image_mode = .Some(m)
+                opts.image_mode_explicit = true
+            }
         }
         i += 1
     }
@@ -48,7 +60,7 @@ priv fn main_parse_cli(args: Vec<str>) -> CliOptions {
 }
 
 priv fn main_help_text() -> str {
-    "pincer-blood $PINCER_VERSION — Terminal client for Lobsters, Hacker News, and RSS/Atom feeds\n\nUsage:\n  pincer-blood [OPTIONS]\n\nOptions:\n  --theme <slug>     Start with theme (dark, pincer, catppuccin, tokyo-night, gruvbox, rose-pine, nord, dracula, light, ansi)\n  --feed <name>      Start with feed (all, hot, new, hn, hn-new, ask, show, rss)\n  --keymap <preset>  Keymap preset (vim, plain)\n  --high-contrast    Enable high-contrast accessibility palette\n  --smoke            Run live end-to-end API + headless TUI smoke check and exit\n  -V, --version      Print version\n  -h, --help         Print this help\n"
+    "pincer-blood $PINCER_VERSION — Terminal client for Lobsters, Hacker News, and RSS/Atom feeds\n\nUsage:\n  pincer-blood [OPTIONS]\n\nOptions:\n  --theme <slug>     Start with theme (dark, pincer, catppuccin, tokyo-night, gruvbox, rose-pine, nord, dracula, light, ansi)\n  --feed <name>      Start with feed (all, hot, new, hn, hn-new, ask, show, rss)\n  --keymap <preset>  Keymap preset (vim, plain)\n  --images <mode>    Image protocol override (auto, kitty, iterm2, sixel, blocks)\n  --high-contrast    Enable high-contrast accessibility palette\n  --smoke            Run live end-to-end API + headless TUI smoke check and exit\n  -V, --version      Print version\n  -h, --help         Print this help\n"
 }
 
 priv fn main_is_safe_http_url(url: str) -> bool {
@@ -555,6 +567,8 @@ priv fn main_run_tui(
     io_sink: std.sync.Sink<Effect>,
     bg_sink: std.sync.Sink<Effect>,
     term_program: str,
+    env_hints: GfxEnvHints,
+    forced_image_mode: Option<ImageRenderMode>,
 ) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio } {
     let h = tui.open_host(config)
     if !h.is_tty() {
@@ -566,10 +580,21 @@ priv fn main_run_tui(
         rt.resize(ws.ws_col, ws.ws_row)
         rt.note_host_size(ws)
     }
-    app.image_mode = gfx_detect_image_mode(rt.caps, term_program)
 
     let gfx = GfxState {}
     let gfx_buf = std.bytes.Bytes.with_capacity(16384)
+    if forced_image_mode is .Some(fm) {
+        if fm != .Blocks && rt.caps.mux is .Tmux {
+            gfx.tmux_passthrough = true
+        }
+    } else {
+        gfx_write_capability_probes(rt.caps, mut gfx_buf)
+        if gfx_buf.len() > 0 {
+            let _ = h.write(gfx_buf.view_of())
+        }
+    }
+    app.image_mode = gfx_resolve_image_mode(rt.caps, term_program, env_hints, forced_image_mode, gfx)
+
     let scratch: [u8; 4096] = [0; 4096]
     let events = Vec.with_capacity<terminal.Event>(64)
     let quit = false
@@ -603,14 +628,14 @@ priv fn main_run_tui(
         }
 
         if rt.is_dirty() {
-            let detected = gfx_detect_image_mode(rt.caps, term_program)
+            let detected = gfx_resolve_image_mode(rt.caps, term_program, env_hints, forced_image_mode, gfx)
             if detected != app.image_mode {
                 app.image_mode = detected
                 gfx.force_repaint = true
             }
             let _ = rt.render(h.now()) { mut v => main_draw(mut app, mut v) }
             let desired = gfx_collect_desired(app, rt.view.decl, rt.laid)
-            if gfx_needs_iterm2_grid_redraw(gfx, app.image_mode, desired) {
+            if gfx_needs_cell_grid_redraw(gfx, app.image_mode, desired) {
                 terminal.redraw(mut rt.grid, mut rt.enc)
                 let _ = rt.commit()
             }
@@ -657,6 +682,17 @@ priv fn main_run_tui(
             rt.step_bytes([], ev_now, mut events)
             h.sync_input_deadline(rt.keys.deadline)
             for ev in events {
+                if ev is terminal.Event.Unknown { span } {
+                    let start = span.off.to_u64()
+                    let len = span.len.to_u64()
+                    if start <= rt.rx.len() && len <= rt.rx.len() - start {
+                        let frame: [u8] = rt.rx.view_of()[start..(start + len)]
+                        if gfx_handle_probe_reply(mut gfx, mut rt.caps, frame) {
+                            gfx.force_repaint = true
+                            rt.mark_dirty()
+                        }
+                    }
+                }
                 if rt.layout_dirty {
                     let _ = rt.render(ev_now) { mut v => main_draw(mut app, mut v) }
                     rt.mark_dirty()
@@ -666,7 +702,7 @@ priv fn main_run_tui(
                     app.update_cell_pixels(h.size())
                     gfx.force_repaint = true
                 }
-                let detected = gfx_detect_image_mode(rt.caps, term_program)
+                let detected = gfx_resolve_image_mode(rt.caps, term_program, env_hints, forced_image_mode, gfx)
                 if detected != app.image_mode {
                     app.image_mode = detected
                     gfx.force_repaint = true
@@ -966,6 +1002,17 @@ pub fn main() -> u8 {
                 }
 
                 let term_program = std.sys.Env.var("TERM_PROGRAM") ?? ""
+                let env_hints = GfxEnvHints {
+                    kitty: (std.sys.Env.var("GHOSTTY_RESOURCES_DIR") ?? "").len() > 0
+                        || (std.sys.Env.var("KITTY_WINDOW_ID") ?? "").len() > 0
+                        || (std.sys.Env.var("WEZTERM_PANE") ?? "").len() > 0
+                    iterm: (std.sys.Env.var("ITERM_SESSION_ID") ?? "").len() > 0
+                }
+                let forced_image_mode: Option<ImageRenderMode> = if opts.image_mode_explicit {
+                    opts.image_mode
+                } else {
+                    ImageRenderMode.from_name(std.sys.Env.var("PINCER_IMAGES") ?? "")
+                }
                 let exit_code = main_run_tui(
                     mut rt,
                     mut app,
@@ -975,6 +1022,8 @@ pub fn main() -> u8 {
                     io_sink,
                     bg_sink,
                     term_program,
+                    env_hints,
+                    forced_image_mode,
                 )
 
                 std.sync.Channel.close(io_jobs)

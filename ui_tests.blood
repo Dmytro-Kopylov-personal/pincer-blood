@@ -686,8 +686,28 @@ test "ui native kitty image mode emits canvas placeholders and falls back on ans
     assert desired_lb.len() == 1
     assert tui.audit_frame(ta.rt.view.decl, ta.rt.laid, ta.rt.grid).is_empty()
 
-    // 3. ANSI theme falls back to halfblocks
+    // 3. Sixel mode accepts RGBA pixels even without pre-encoded PNG bytes
+    state.image_mode = .Sixel
+    state.overlay = .None
+    state.article_images.insert(img_url.clone(), DecodedImage {
+        url: img_url.clone()
+        alt: "Retina Diagram"
+        width: 4
+        height: 4
+        pixels: ui_test_make_4x4_image(img_url, "Retina Diagram").pixels
+        png_bytes: []
+    })
+    let _ = ta.draw { mut v => draw_app(state, mut v) }
+    assert !ta.contains("▀")
+    assert ta.contains("Sixel")
+    assert tui.canvas_area_by_tag(ta.rt.view.decl, ta.rt.laid, GFX_TAG_INLINE_BASE) is .Some(_)
+    assert gfx_collect_desired(state, ta.rt.view.decl, ta.rt.laid).len() == 1
+
+    // 4. ANSI theme falls back to halfblocks
     state.theme = .Ansi
+    state.overlay = .ImageLightbox
+    state.lightbox_idx = 0
+    state.image_mode = .Kitty
     state.article_images.insert(img_url.clone(), DecodedImage {
         url: img_url.clone()
         alt: "Retina Diagram"

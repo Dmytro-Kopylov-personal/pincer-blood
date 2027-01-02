@@ -164,21 +164,124 @@ test "iterm2 frame sync emits OSC 1337 and flags grid redraw on change" {
     let gfx = GfxState {}
     let buf = std.bytes.Bytes.new()
     let p1: Vec<GfxPlacement> = [GfxPlacement { url: url.clone(), x: 2, y: 3, cols: 50, rows: 14 }]
-    assert !gfx_needs_iterm2_grid_redraw(gfx, .ITerm2, p1)
+    assert !gfx_needs_cell_grid_redraw(gfx, .ITerm2, p1)
     gfx_build_frame_bytes(mut gfx, .ITerm2, app, p1, mut buf)
     let s1 = gfx_test_bytes_as_str(buf)
     assert s1.contains("\u{1b}[4;3H\u{1b}]1337;File=inline=1;size=48;width=50;height=14;preserveAspectRatio=1:")
     assert s1.contains("\u{07}")
 
     // Unchanged frame needs no grid redraw and emits zero bytes
-    assert !gfx_needs_iterm2_grid_redraw(gfx, .ITerm2, p1)
+    assert !gfx_needs_cell_grid_redraw(gfx, .ITerm2, p1)
     gfx_build_frame_bytes(mut gfx, .ITerm2, app, p1, mut buf)
     assert buf.len() == 0
 
     // Moving or hiding triggers grid redraw to clear stale image cells
     let p2: Vec<GfxPlacement> = [GfxPlacement { url: url.clone(), x: 2, y: 6, cols: 50, rows: 14 }]
-    assert gfx_needs_iterm2_grid_redraw(gfx, .ITerm2, p2)
-    assert gfx_needs_iterm2_grid_redraw(gfx, .ITerm2, [])
+    assert gfx_needs_cell_grid_redraw(gfx, .ITerm2, p2)
+    assert gfx_needs_cell_grid_redraw(gfx, .ITerm2, [])
+}
+
+test "active probes emit raw or tmux passthrough and parse kitty, iterm2, and sixel replies" {
+    let caps = terminal.caps_for("dumb", "truecolor", .None, .Some("rex"))
+    let probes = std.bytes.Bytes.new()
+    gfx_write_capability_probes(caps, mut probes)
+    let ps = gfx_test_bytes_as_str(probes)
+    assert ps.contains("\u{1b}_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\")
+    assert ps.contains("\u{1b}]1337;Capabilities\u{1b}\\")
+    assert ps.contains("\u{1b}[?2;1;0S")
+
+    let tmux_caps = caps.clone()
+    tmux_caps.mux = .Tmux
+    let tmux_probes = std.bytes.Bytes.new()
+    gfx_write_capability_probes(tmux_caps, mut tmux_probes)
+    let tps = gfx_test_bytes_as_str(tmux_probes)
+    assert tps.contains("\u{1b}Ptmux;\u{1b}\u{1b}_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\u{1b}\\\u{1b}\\")
+
+    // Kitty probe reply activates Kitty even on unknown TERM_PROGRAM="rex" and inside tmux
+    let gfx_k = GfxState {}
+    let caps_k = tmux_caps.clone()
+    assert gfx_handle_probe_reply(mut gfx_k, mut caps_k, b"\x1b_Gi=31337;OK\x1b\\")
+    assert gfx_k.probed_kitty
+    assert gfx_k.tmux_passthrough
+    assert gfx_resolve_image_mode(caps_k, "rex", GfxEnvHints {}, .None, gfx_k) == .Kitty
+
+    // iTerm2 Capabilities reply with 'F' activates iTerm2
+    let gfx_i = GfxState {}
+    let caps_i = caps.clone()
+    assert gfx_handle_probe_reply(mut gfx_i, mut caps_i, b"\x1b]1337;Capabilities=LF\x1b\\")
+    assert gfx_i.probed_iterm2
+    assert gfx_resolve_image_mode(caps_i, "rex", GfxEnvHints {}, .None, gfx_i) == .ITerm2
+
+    // Sixel XTSMGRAPHICS reply activates Sixel
+    let gfx_s = GfxState {}
+    let caps_s = caps.clone()
+    assert gfx_handle_probe_reply(mut gfx_s, mut caps_s, b"\x1b[?2;0;1024;768S")
+    assert gfx_s.probed_sixel
+    assert gfx_resolve_image_mode(caps_s, "rex", GfxEnvHints {}, .None, gfx_s) == .Sixel
+
+    // Explicit forced override wins over everything
+    assert gfx_resolve_image_mode(caps_s, "rex", GfxEnvHints {}, .Some(.Kitty), gfx_s) == .Kitty
+    assert gfx_resolve_image_mode(caps_k, "ghostty", GfxEnvHints { kitty: true }, .Some(.Blocks), gfx_k) == .Blocks
+}
+
+test "tmux passthrough wraps kitty APC without wrapping cursor moves" {
+    let app = App.new(UserConfig {}, PersistedState {})
+    let url = "https://example.org/tmux.png"
+    app.article_images.insert(url.clone(), DecodedImage {
+        url: url.clone()
+        alt: "Tmux"
+        width: 100
+        height: 50
+        pixels: []
+        png_bytes: gfx_test_make_png_bytes(32)
+    })
+
+    let gfx = GfxState { tmux_passthrough: true }
+    let buf = std.bytes.Bytes.new()
+    let p1: Vec<GfxPlacement> = [GfxPlacement { url: url.clone(), x: 1, y: 2, cols: 20, rows: 10 }]
+    gfx_build_frame_bytes(mut gfx, .Kitty, app, p1, mut buf)
+    let out = gfx_test_bytes_as_str(buf)
+    assert out.contains("\u{1b}Ptmux;\u{1b}\u{1b}_Ga=t,f=100,i=1,q=2,m=0;")
+    assert out.contains("\u{1b}[3;2H\u{1b}Ptmux;\u{1b}\u{1b}_Ga=p,i=1,p=1,c=20,r=10,C=1,q=2\u{1b}\u{1b}\\\u{1b}\\")
+}
+
+test "sixel frame sync emits DCS palette RLE and flags grid redraw on change" {
+    let app = App.new(UserConfig {}, PersistedState {})
+    app.cell_px_w = 8
+    app.cell_px_h = 16
+    let url = "https://example.org/sixel.png"
+    // 8x12 image: top 6 rows red, bottom 6 rows blue
+    let px: Vec<u8> = Vec.with_capacity(8 * 12 * 4)
+    for y in 0..12 {
+        for _ in 0..8 {
+            if y < 6 {
+                px.push(255); px.push(0); px.push(0); px.push(255)
+            } else {
+                px.push(0); px.push(0); px.push(255); px.push(255)
+            }
+        }
+    }
+    app.article_images.insert(url.clone(), DecodedImage {
+        url: url.clone()
+        alt: "Sixel"
+        width: 8
+        height: 12
+        pixels: px
+    })
+
+    let gfx = GfxState {}
+    let buf = std.bytes.Bytes.new()
+    let p1: Vec<GfxPlacement> = [GfxPlacement { url: url.clone(), x: 0, y: 0, cols: 20, rows: 10 }]
+    gfx_build_frame_bytes(mut gfx, .Sixel, app, p1, mut buf)
+    let out = gfx_test_bytes_as_str(buf)
+    assert out.contains("\u{1b}[1;1H\u{1b}P0;1q\"1;1;8;12")
+    assert out.contains(";2;100;0;0")
+    assert out.contains(";2;0;0;100")
+    assert out.contains("!8~")
+    assert out.contains("-")
+    assert out.contains("\u{1b}\\")
+    assert !gfx_needs_cell_grid_redraw(gfx, .Sixel, p1)
+    assert gfx_needs_cell_grid_redraw(gfx, .Sixel, [])
 }
 
 test "ui_image_target_cells preserves aspect ratio across retina cell dimensions" {
